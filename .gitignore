@@ -1,0 +1,130 @@
+# ---------------------------------------------------------------------------
+# Oarfish — Comprehensive Git Ignore Specification
+# Covers: Flutter, Dart, Android NDK/Gradle, IDEs (VS Code, Android Studio),
+# OS artifacts, secrets, keystores, and build caches.
+# ---------------------------------------------------------------------------
+
+# === Flutter & Dart Artifacts ===
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+build/
+coverage/
+doc/api/
+*.dart_tool
+
+# Symbolication & Obfuscation outputs
+app.*.symbols
+app.*.map.json
+
+# === Android & Gradle Artifacts ===
+.gradle/
+**/android/.gradle/
+android/app/build/
+android/app/debug/
+android/app/profile/
+android/app/release/
+android/app/intermediates/
+android/.cxx/
+**/android/.cxx/
+android/captures/
+**/captures/
+
+# Compiled Android Binaries & Packages
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Machine-Local Android Properties & SDK Paths
+local.properties
+**/local.properties
+android/local.properties
+
+# Private Signing Keys, Certificates & Keystores
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+key.properties
+**/key.properties
+android/key.properties
+keystore/
+signing/
+
+# Crashlytics & Google Services private configs
+crashlytics-build.properties
+google-services.json
+GoogleService-Info.plist
+
+# === Environment & Secrets ===
+.env
+.env.*
+*.env
+*.secrets
+secrets.json
+
+# === IntelliJ / Android Studio ===
+.idea/
+*.iml
+*.ipr
+*.iws
+out/
+
+# === Visual Studio Code ===
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+*.code-workspace
+
+# === Operating System Files ===
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon\r
+._*
+.Spotlight-V100
+.Trashes
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+*.stackdump
+[Dd]esktop.ini
+$RECYCLE.BIN/
+
+# Linux
+*~
+.directory
+
+# === Logs & Temporary Build Outputs ===
+*.log
+*.buildlog
+*.tmp
+*.bak
+*.swp
+*~
+
+# === Local ROMs & Save Files (Prevent accidental copyright commits) ===
+*.gba
+*.nds
+*.sav
+*.dsv
+*.zip
+*.7z
+*.rar
+
+# === Temporary Reports & Scratch Files ===
+REPOSITORY_CLEANUP_REPORT.md
+scratch/
+tmp/
+temp/
