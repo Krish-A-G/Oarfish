@@ -99,9 +99,9 @@ void main() {
       }
 
       // Empty state title and message
-      expect(find.text('Your Library is Empty'), findsOneWidget);
-      expect(find.textContaining('Import your legally obtained GBA or NDS ROMs'), findsOneWidget);
-      expect(find.text('Import First ROM'), findsOneWidget);
+      expect(find.text('Select ROM Folder'), findsOneWidget);
+      expect(find.textContaining('Oarfish scans your chosen folder'), findsOneWidget);
+      expect(find.text('Select Folder'), findsOneWidget);
     });
   });
 

@@ -1,3 +1,4 @@
+import 'package:path/path.dart' as p;
 import 'platform_type.dart';
 
 class Game {
@@ -5,13 +6,20 @@ class Game {
   final String title;
   final String romPath;
   final PlatformType platform;
-  final String romHash; // SHA-256
+  final String romHash; // Fast fingerprint or SHA-256
   final String? gameCode; // e.g. BPRE, CPUJ
   final String? artworkPath;
   final int fileSize;
   final DateTime createdAt;
   final DateTime? lastPlayedAt;
   final bool isInLibrary;
+
+  // Folder-based library metadata (zero copy)
+  final String? romDisplayName;
+  final String? folderUri;
+  final String? parentDocId;
+  final String? relativePath;
+  final int lastModifiedMs;
 
   const Game({
     required this.id,
@@ -25,7 +33,27 @@ class Game {
     required this.createdAt,
     this.lastPlayedAt,
     this.isInLibrary = true,
+    this.romDisplayName,
+    this.folderUri,
+    this.parentDocId,
+    this.relativePath,
+    this.lastModifiedMs = 0,
   });
+
+  bool get isSafUri => romPath.startsWith('content://');
+
+  String get effectiveRomFileName {
+    if (romDisplayName != null && romDisplayName!.isNotEmpty) {
+      return romDisplayName!;
+    }
+    if (relativePath != null && relativePath!.isNotEmpty) {
+      return p.basename(relativePath!);
+    }
+    if (romPath.isNotEmpty && !romPath.startsWith('content://')) {
+      return p.basename(romPath);
+    }
+    return platform == PlatformType.nds ? '$title.nds' : '$title.gba';
+  }
 
   Map<String, dynamic> toMap() {
     return {
@@ -40,6 +68,11 @@ class Game {
       'created_at': createdAt.toIso8601String(),
       'last_played_at': lastPlayedAt?.toIso8601String(),
       'is_in_library': isInLibrary ? 1 : 0,
+      'rom_display_name': romDisplayName,
+      'folder_uri': folderUri,
+      'parent_doc_id': parentDocId,
+      'relative_path': relativePath,
+      'last_modified_ms': lastModifiedMs,
     };
   }
 
@@ -58,6 +91,11 @@ class Game {
           ? DateTime.parse(map['last_played_at'] as String)
           : null,
       isInLibrary: (map['is_in_library'] as int? ?? 1) == 1,
+      romDisplayName: map['rom_display_name'] as String?,
+      folderUri: map['folder_uri'] as String?,
+      parentDocId: map['parent_doc_id'] as String?,
+      relativePath: map['relative_path'] as String?,
+      lastModifiedMs: (map['last_modified_ms'] as int?) ?? 0,
     );
   }
 
@@ -72,6 +110,11 @@ class Game {
     DateTime? createdAt,
     DateTime? lastPlayedAt,
     bool? isInLibrary,
+    String? romDisplayName,
+    String? folderUri,
+    String? parentDocId,
+    String? relativePath,
+    int? lastModifiedMs,
   }) {
     return Game(
       id: id,
@@ -85,6 +128,11 @@ class Game {
       createdAt: createdAt ?? this.createdAt,
       lastPlayedAt: lastPlayedAt ?? this.lastPlayedAt,
       isInLibrary: isInLibrary ?? this.isInLibrary,
+      romDisplayName: romDisplayName ?? this.romDisplayName,
+      folderUri: folderUri ?? this.folderUri,
+      parentDocId: parentDocId ?? this.parentDocId,
+      relativePath: relativePath ?? this.relativePath,
+      lastModifiedMs: lastModifiedMs ?? this.lastModifiedMs,
     );
   }
 

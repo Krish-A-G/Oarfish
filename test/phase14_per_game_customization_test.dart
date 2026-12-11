@@ -279,12 +279,19 @@ void main() {
       await tester.tap(find.text('Open'));
       await tester.pumpAndSettle();
 
-      // Verify "Controls" action tile is present for Nintendo DS
+      // Verify "Controls" action tile opens dedicated Controls section
       expect(find.text('Controls'), findsOneWidget);
-      expect(find.text('Drag & resize on screen'), findsOneWidget);
-
-      // Tap Controls
       await tester.tap(find.text('Controls'));
+      await tester.pumpAndSettle();
+
+      // Inside Controls section: selector, Edit Layout, Reset Layout, Restore Global Default
+      expect(find.text('CONTROLS'), findsOneWidget);
+      expect(find.text('Edit Layout'), findsOneWidget);
+      expect(find.text('Reset Layout'), findsOneWidget);
+      expect(find.text('Restore Global Default'), findsOneWidget);
+
+      // Tap Edit Layout
+      await tester.tap(find.text('Edit Layout'));
       await tester.pumpAndSettle();
 
       expect(customizeTriggered, isTrue);
@@ -346,12 +353,17 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
+      expect(find.text('Edit Layout'), findsOneWidget);
+      await tester.tap(find.text('Edit Layout'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
       // Emulation should be paused, core alive
       expect(emulatorService.isPaused, isTrue);
       expect(emulatorService.isRunning, isTrue);
 
       // Verify live editing toolbar is visible on gameplay screen
-      expect(find.text('Controls'), findsWidgets);
+      expect(find.textContaining('Controls'), findsWidgets);
       expect(find.text('Save'), findsOneWidget);
       expect(find.text('Cancel'), findsOneWidget);
       expect(find.text('Reset'), findsOneWidget);

@@ -2,43 +2,62 @@ import 'package:flutter/material.dart';
 import '../core/theme/app_motion.dart';
 import '../core/theme/app_theme.dart';
 import '../services/rom_import_service.dart';
-import 'app_loading_indicator.dart';
 
-/// Modal dialog showing real-time, multi-stage ROM import progress.
+class ImportProgressUpdate {
+  final RomImportStage stage;
+  final String statusText;
+  final double? progress;
+
+  const ImportProgressUpdate({
+    required this.stage,
+    required this.statusText,
+    this.progress,
+  });
+}
+
+/// Modal dialog showing real-time ROM import progress using a circular loading indicator.
+/// Determinate progress is displayed when byte counts are available; indeterminate otherwise.
 class ImportProgressModal extends StatelessWidget {
   final RomImportStage stage;
   final String statusText;
   final String fileName;
+  final double? progress;
 
   const ImportProgressModal({
     super.key,
     required this.stage,
     required this.statusText,
     required this.fileName,
+    this.progress,
   });
 
   static Future<T?> show<T>(
     BuildContext context, {
-    required Stream<MapEntry<RomImportStage, String>> progressStream,
+    required Stream<ImportProgressUpdate> progressStream,
     required String fileName,
   }) {
     return showDialog<T>(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => StreamBuilder<MapEntry<RomImportStage, String>>(
+      builder: (ctx) => StreamBuilder<ImportProgressUpdate>(
         stream: progressStream,
-        initialData: const MapEntry(
-          RomImportStage.validatingFile,
-          'Validating ROM file integrity...',
+        initialData: const ImportProgressUpdate(
+          stage: RomImportStage.validatingFile,
+          statusText: 'Validating ROM file integrity...',
+          progress: null,
         ),
         builder: (context, snapshot) {
-          final currentStage = snapshot.data?.key ?? RomImportStage.validatingFile;
-          final currentText = snapshot.data?.value ?? 'Processing...';
+          final update = snapshot.data ??
+              const ImportProgressUpdate(
+                stage: RomImportStage.validatingFile,
+                statusText: 'Processing...',
+              );
 
           return ImportProgressModal(
-            stage: currentStage,
-            statusText: currentText,
+            stage: update.stage,
+            statusText: update.statusText,
             fileName: fileName,
+            progress: update.progress,
           );
         },
       ),
@@ -47,7 +66,7 @@ class ImportProgressModal extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isComplete = stage == RomImportStage.complete;
+    final pct = progress != null ? (progress!.clamp(0.0, 1.0) * 100).round() : null;
 
     return PopScope(
       canPop: false,
@@ -61,35 +80,36 @@ class ImportProgressModal extends StatelessWidget {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            // Header icon / loading indicator
-            AnimatedSwitcher(
-              duration: AppMotion.durationMedium,
-              child: isComplete
-                  ? Container(
-                      key: const ValueKey('complete'),
-                      width: 48,
-                      height: 48,
-                      decoration: const BoxDecoration(
-                        color: Color(0x2E388E3C),
-                        shape: BoxShape.circle,
+            // Circular loading indicator (no tick animation during processing)
+            SizedBox(
+              width: 52,
+              height: 52,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  CircularProgressIndicator(
+                    value: progress?.clamp(0.0, 1.0),
+                    strokeWidth: 3.5,
+                    backgroundColor: AppTheme.surfaceVariant,
+                    color: AppTheme.primaryOrange,
+                  ),
+                  if (pct != null)
+                    Text(
+                      '$pct%',
+                      style: const TextStyle(
+                        color: AppTheme.textPrimary,
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
                       ),
-                      child: const Icon(
-                        Icons.check_rounded,
-                        color: AppTheme.successGreen,
-                        size: 28,
-                      ),
-                    )
-                  : const AppLoadingIndicator(
-                      key: ValueKey('loading'),
-                      size: LoadingSize.large,
                     ),
+                ],
+              ),
             ),
             const SizedBox(height: 18),
 
-            // Dialog Title
-            Text(
-              isComplete ? 'ROM Imported Successfully!' : 'Importing ROM',
-              style: const TextStyle(
+            const Text(
+              'Importing ROM',
+              style: TextStyle(
                 color: AppTheme.textPrimary,
                 fontSize: 15,
                 fontWeight: FontWeight.bold,
@@ -97,7 +117,6 @@ class ImportProgressModal extends StatelessWidget {
             ),
             const SizedBox(height: 4),
 
-            // Filename pill
             Text(
               fileName,
               maxLines: 1,
@@ -111,33 +130,31 @@ class ImportProgressModal extends StatelessWidget {
             ),
             const SizedBox(height: 16),
 
-            // Real Stage Checklist
             _buildStageRow(
-              title: '1. Validate file format & integrity',
+              title: '1. Validate ROM integrity',
               isActive: stage == RomImportStage.validatingFile,
               isFinished: stage.index > RomImportStage.validatingFile.index,
             ),
             const SizedBox(height: 8),
             _buildStageRow(
-              title: '2. Parse metadata & SHA-256 hash',
+              title: '2. Parse metadata & SHA-256',
               isActive: stage == RomImportStage.parsingMetadata,
               isFinished: stage.index > RomImportStage.parsingMetadata.index,
             ),
             const SizedBox(height: 8),
             _buildStageRow(
-              title: '3. Copy to isolated game storage',
+              title: '3. Copy to game storage',
               isActive: stage == RomImportStage.preparingStorage,
               isFinished: stage.index > RomImportStage.preparingStorage.index,
             ),
             const SizedBox(height: 8),
             _buildStageRow(
-              title: '4. Initialize 4 independent save slots',
-              isActive: stage == RomImportStage.seedingSlots,
-              isFinished: stage.index >= RomImportStage.seedingSlots.index,
+              title: '4. Register in library & artwork',
+              isActive: stage == RomImportStage.seedingSlots || stage == RomImportStage.complete,
+              isFinished: stage == RomImportStage.complete,
             ),
             const SizedBox(height: 14),
 
-            // Active step text
             AnimatedSwitcher(
               duration: AppMotion.durationFast,
               child: Text(
@@ -177,15 +194,7 @@ class ImportProgressModal extends StatelessWidget {
 
     return Row(
       children: [
-        AnimatedSwitcher(
-          duration: AppMotion.durationFast,
-          child: Icon(
-            iconData,
-            key: ValueKey('$title-$isFinished-$isActive'),
-            size: 15,
-            color: iconColor,
-          ),
-        ),
+        Icon(iconData, size: 15, color: iconColor),
         const SizedBox(width: 8),
         Expanded(
           child: Text(

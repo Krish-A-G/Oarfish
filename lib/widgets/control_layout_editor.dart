@@ -13,6 +13,7 @@ class ControlLayoutEditor extends StatefulWidget {
   final bool initialIsLandscape;
   final Game? game;
   final String? gameId;
+  final ControlLayoutMode? layoutMode;
 
   const ControlLayoutEditor({
     super.key,
@@ -20,6 +21,7 @@ class ControlLayoutEditor extends StatefulWidget {
     this.initialIsLandscape = false,
     this.game,
     this.gameId,
+    this.layoutMode,
   });
 
   static Future<void> show(
@@ -27,6 +29,7 @@ class ControlLayoutEditor extends StatefulWidget {
     PlatformType platform = PlatformType.nds,
     Game? game,
     String? gameId,
+    ControlLayoutMode? layoutMode,
   }) {
     final isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
     return Navigator.of(context).push(
@@ -37,6 +40,7 @@ class ControlLayoutEditor extends StatefulWidget {
           initialIsLandscape: isLandscape,
           game: game,
           gameId: gameId,
+          layoutMode: layoutMode,
         ),
       ),
     );
@@ -52,6 +56,7 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
 
   late ControlLayoutProfile _currentProfile;
   late bool _isLandscape;
+  ControlLayoutMode _activeMode = ControlLayoutMode.classic;
   ControlElement? _selectedElement;
   ControlLayoutConfig? _gameConfig;
   bool _isLoading = true;
@@ -67,15 +72,32 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
 
   Future<void> _initLayout() async {
     ControlLayoutConfig config;
+    ControlLayoutMode mode = widget.layoutMode ?? ControlLayoutMode.classic;
+
     if (_effectiveGameId != null) {
-      config = await _gameSettingsService.getControlLayout(_effectiveGameId!);
+      if (widget.layoutMode == null) {
+        final resolved = await _gameSettingsService.getResolvedSettings(
+          _effectiveGameId!,
+          globalSettings: _settingsService,
+          game: widget.game,
+        );
+        mode = resolved.controlLayoutMode;
+        config = resolved.layoutForMode(mode);
+      } else {
+        config = await _gameSettingsService.getControlLayout(
+          _effectiveGameId!,
+          mode: mode,
+        );
+      }
       _gameConfig = config;
     } else {
+      mode = widget.layoutMode ?? _settingsService.defaultControlLayoutMode;
       config = _settingsService.controlLayout;
     }
 
     if (mounted) {
       setState(() {
+        _activeMode = mode;
         _currentProfile = _isLandscape ? config.landscape : config.portrait;
         _isLoading = false;
       });
@@ -85,9 +107,9 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
   Future<void> _resetToDefault() async {
     final confirmed = await ConfirmDialog.show(
       context,
-      title: 'Reset Controls to Default?',
+      title: 'Reset ${_activeMode.displayName}?',
       message:
-          'Reset virtual controls for ${_isLandscape ? "Landscape" : "Portrait"} back to default positions and sizes?',
+          'Restore ${_activeMode.displayName} controls for ${_isLandscape ? "Landscape" : "Portrait"} to default?',
       confirmLabel: 'Reset',
       isDestructive: true,
     );
@@ -95,15 +117,15 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
     if (confirmed && mounted) {
       setState(() {
         _currentProfile = _isLandscape
-            ? ControlLayoutProfile.defaultLandscape()
-            : ControlLayoutProfile.defaultPortrait();
+            ? ControlLayoutProfile.defaultLandscapeForMode(_activeMode)
+            : ControlLayoutProfile.defaultPortraitForMode(_activeMode);
         _selectedElement = null;
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Controls reset to default layout'),
+        SnackBar(
+          content: Text('${_activeMode.displayName} layout reset to default'),
           backgroundColor: AppTheme.surfaceElevated,
-          duration: Duration(seconds: 1),
+          duration: const Duration(seconds: 1),
         ),
       );
     }
@@ -111,7 +133,7 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
 
   Future<void> _saveLayout() async {
     final baseConfig = _effectiveGameId != null
-        ? (_gameConfig ?? ControlLayoutConfig.defaults())
+        ? (_gameConfig ?? ControlLayoutConfig.defaultsForMode(_activeMode))
         : _settingsService.controlLayout;
 
     final updatedConfig = ControlLayoutConfig(
@@ -120,7 +142,11 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
     );
 
     if (_effectiveGameId != null) {
-      await _gameSettingsService.saveControlLayout(_effectiveGameId!, updatedConfig);
+      await _gameSettingsService.saveControlLayout(
+        _effectiveGameId!,
+        updatedConfig,
+        mode: _activeMode,
+      );
     } else {
       await _settingsService.updateControlLayout(updatedConfig);
     }
@@ -130,7 +156,7 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
         SnackBar(
           content: Text(
             widget.game != null
-                ? 'Control layout saved for "${widget.game!.title}"!'
+                ? '${_activeMode.displayName} layout saved for "${widget.game!.title}"!'
                 : 'Control layout saved successfully!',
           ),
           backgroundColor: AppTheme.successGreen,
@@ -143,6 +169,38 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
     }
   }
 
+  ElementLayout _elementLayoutOrDefault(ControlElement element) {
+    final defaults = _isLandscape
+        ? ControlLayoutProfile.defaultLandscapeForMode(_activeMode)
+        : ControlLayoutProfile.defaultPortraitForMode(_activeMode);
+    return _currentProfile.getLayout(
+      element,
+      defaults.elements[element] ?? const ElementLayout(normalizedX: 0.5, normalizedY: 0.5),
+    );
+  }
+
+  void _handleMoved(ControlElement element, double newNormX, double newNormY) {
+    final current = _elementLayoutOrDefault(element);
+    setState(() {
+      _selectedElement = element;
+      _currentProfile = _currentProfile.copyWithElement(
+        element,
+        current.copyWith(normalizedX: newNormX, normalizedY: newNormY),
+      );
+    });
+  }
+
+  void _handleResized(ControlElement element, double newScale) {
+    final current = _elementLayoutOrDefault(element);
+    setState(() {
+      _selectedElement = element;
+      _currentProfile = _currentProfile.copyWithElement(
+        element,
+        current.copyWith(scale: newScale),
+      );
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
@@ -153,7 +211,7 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
     }
 
     final titleText = widget.game != null
-        ? '${widget.game!.title} (${_isLandscape ? "Landscape" : "Portrait"})'
+        ? '${_activeMode.shortLabel} (${_isLandscape ? "Landscape" : "Portrait"})'
         : 'Edit Controls (${_isLandscape ? "Landscape" : "Portrait"})';
 
     return Scaffold(
@@ -194,121 +252,94 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
       body: SafeArea(
         child: Column(
           children: [
-            // Selected Element Scale Slider if an element is selected
             if (_selectedElement != null) _buildElementToolbar(),
-
-            // Interactive Drag Canvas
             Expanded(
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final w = constraints.maxWidth;
-                  final h = constraints.maxHeight;
-
-                  return Stack(
-                    children: [
-                      // Grid guide overlay
-                      Positioned.fill(
-                        child: CustomPaint(
-                          painter: GridGuidePainter(),
-                        ),
-                      ),
-
-                      // Draggable Elements
-                      _buildDraggableItem(
-                        element: ControlElement.dpad,
-                        label: 'D-Pad',
-                        canvasW: w,
-                        canvasH: h,
-                        fallback: const ElementLayout(normalizedX: 0.18, normalizedY: 0.80),
-                        child: AbsorbPointer(
-                          child: Transform.scale(
-                            scale: 0.85,
-                            child: GamepadControls(
-                              platform: widget.platform,
-                              onKeyMaskChanged: (_) {},
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: CustomPaint(painter: GridGuidePainter()),
+                  ),
+                  if (_isLandscape)
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        final wingW = (constraints.maxWidth * 0.24).clamp(132.0, 200.0);
+                        return Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            SizedBox(
+                              width: wingW,
+                              child: GamepadControls(
+                                platform: widget.platform,
+                                layoutMode: _activeMode,
+                                layoutProfile: _currentProfile,
+                                isLandscape: true,
+                                wing: GamepadWing.left,
+                                isEditing: true,
+                                selectedElement: _selectedElement,
+                                onSelectElement: (e) => setState(() => _selectedElement = e),
+                                onElementMoved: _handleMoved,
+                                onElementResized: _handleResized,
+                                onKeyMaskChanged: (_) {},
+                              ),
+                            ),
+                            const Expanded(
+                              child: Center(
+                                child: Text(
+                                  'Screen Area',
+                                  style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
+                                ),
+                              ),
+                            ),
+                            SizedBox(
+                              width: wingW,
+                              child: GamepadControls(
+                                platform: widget.platform,
+                                layoutMode: _activeMode,
+                                layoutProfile: _currentProfile,
+                                isLandscape: true,
+                                wing: GamepadWing.right,
+                                isEditing: true,
+                                selectedElement: _selectedElement,
+                                onSelectElement: (e) => setState(() => _selectedElement = e),
+                                onElementMoved: _handleMoved,
+                                onElementResized: _handleResized,
+                                onKeyMaskChanged: (_) {},
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    )
+                  else
+                    Column(
+                      children: [
+                        const Expanded(
+                          child: Center(
+                            child: Text(
+                              'Screen Area',
+                              style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
                             ),
                           ),
                         ),
-                      ),
-
-                      _buildDraggableItem(
-                        element: ControlElement.actionCluster,
-                        label: 'Action Buttons',
-                        canvasW: w,
-                        canvasH: h,
-                        fallback: const ElementLayout(normalizedX: 0.82, normalizedY: 0.80),
-                        child: AbsorbPointer(
-                          child: Container(
-                            padding: const EdgeInsets.all(8),
-                            decoration: BoxDecoration(
-                              color: AppTheme.surfaceElevated.withValues(alpha: 0.8),
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: const Text(
-                              'A / B / X / Y',
-                              style: TextStyle(color: AppTheme.primaryOrange, fontWeight: FontWeight.bold, fontSize: 12),
-                            ),
+                        SizedBox(
+                          height: 270,
+                          child: GamepadControls(
+                            platform: widget.platform,
+                            layoutMode: _activeMode,
+                            layoutProfile: _currentProfile,
+                            isLandscape: false,
+                            wing: GamepadWing.full,
+                            isEditing: true,
+                            selectedElement: _selectedElement,
+                            onSelectElement: (e) => setState(() => _selectedElement = e),
+                            onElementMoved: _handleMoved,
+                            onElementResized: _handleResized,
+                            onKeyMaskChanged: (_) {},
                           ),
                         ),
-                      ),
-
-                      _buildDraggableItem(
-                        element: ControlElement.startSelect,
-                        label: 'Start / Select',
-                        canvasW: w,
-                        canvasH: h,
-                        fallback: const ElementLayout(normalizedX: 0.50, normalizedY: 0.94),
-                        child: AbsorbPointer(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                            decoration: BoxDecoration(
-                              color: AppTheme.surfaceElevated.withValues(alpha: 0.8),
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                            child: const Text(
-                              'SELECT  START',
-                              style: TextStyle(color: AppTheme.textSecondary, fontWeight: FontWeight.bold, fontSize: 10),
-                            ),
-                          ),
-                        ),
-                      ),
-
-                      _buildDraggableItem(
-                        element: ControlElement.lShoulder,
-                        label: 'L',
-                        canvasW: w,
-                        canvasH: h,
-                        fallback: const ElementLayout(normalizedX: 0.15, normalizedY: 0.65),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                          decoration: BoxDecoration(
-                            color: AppTheme.surfaceElevated,
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: AppTheme.cardBorder),
-                          ),
-                          child: const Text('L', style: TextStyle(color: AppTheme.textPrimary, fontWeight: FontWeight.bold)),
-                        ),
-                      ),
-
-                      _buildDraggableItem(
-                        element: ControlElement.rShoulder,
-                        label: 'R',
-                        canvasW: w,
-                        canvasH: h,
-                        fallback: const ElementLayout(normalizedX: 0.85, normalizedY: 0.65),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                          decoration: BoxDecoration(
-                            color: AppTheme.surfaceElevated,
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: AppTheme.cardBorder),
-                          ),
-                          child: const Text('R', style: TextStyle(color: AppTheme.textPrimary, fontWeight: FontWeight.bold)),
-                        ),
-                      ),
-                    ],
-                  );
-                },
+                      ],
+                    ),
+                ],
               ),
             ),
           ],
@@ -318,10 +349,7 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
   }
 
   Widget _buildElementToolbar() {
-    final layout = _currentProfile.getLayout(
-      _selectedElement!,
-      const ElementLayout(normalizedX: 0.5, normalizedY: 0.5),
-    );
+    final layout = _elementLayoutOrDefault(_selectedElement!);
 
     return Container(
       color: AppTheme.surfaceElevated,
@@ -336,19 +364,12 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
           const Text('Scale:', style: TextStyle(color: AppTheme.textSecondary, fontSize: 11)),
           Expanded(
             child: Slider(
-              value: layout.scale,
+              value: layout.scale.clamp(0.7, 1.4),
               min: 0.7,
               max: 1.4,
               activeColor: AppTheme.primaryOrange,
               inactiveColor: AppTheme.surfaceVariant,
-              onChanged: (val) {
-                setState(() {
-                  _currentProfile = _currentProfile.copyWithElement(
-                    _selectedElement!,
-                    layout.copyWith(scale: val),
-                  );
-                });
-              },
+              onChanged: (val) => _handleResized(_selectedElement!, val),
             ),
           ),
           Text(
@@ -356,67 +377,6 @@ class _ControlLayoutEditorState extends State<ControlLayoutEditor> {
             style: const TextStyle(color: AppTheme.textPrimary, fontSize: 11, fontWeight: FontWeight.bold),
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _buildDraggableItem({
-    required ControlElement element,
-    required String label,
-    required double canvasW,
-    required double canvasH,
-    required ElementLayout fallback,
-    required Widget child,
-  }) {
-    final layout = _currentProfile.getLayout(element, fallback);
-    final isSelected = _selectedElement == element;
-
-    final posX = (canvasW * layout.normalizedX) - 40;
-    final posY = (canvasH * layout.normalizedY) - 30;
-
-    return Positioned(
-      left: posX.clamp(0.0, canvasW - 80),
-      top: posY.clamp(0.0, canvasH - 60),
-      child: GestureDetector(
-        onTap: () => setState(() => _selectedElement = element),
-        onPanUpdate: (details) {
-          final newNormX = ((posX + details.delta.dx + 40) / canvasW).clamp(0.05, 0.95);
-          final newNormY = ((posY + details.delta.dy + 30) / canvasH).clamp(0.05, 0.95);
-          setState(() {
-            _selectedElement = element;
-            _currentProfile = _currentProfile.copyWithElement(
-              element,
-              layout.copyWith(normalizedX: newNormX, normalizedY: newNormY),
-            );
-          });
-        },
-        child: Container(
-          decoration: BoxDecoration(
-            border: Border.all(
-              color: isSelected ? AppTheme.primaryOrange : AppTheme.cardBorder.withValues(alpha: 0.6),
-              width: isSelected ? 2.0 : 1.0,
-            ),
-            borderRadius: BorderRadius.circular(8),
-            color: isSelected
-                ? AppTheme.primaryOrange.withValues(alpha: 0.15)
-                : Colors.transparent,
-          ),
-          padding: const EdgeInsets.all(4),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                label,
-                style: TextStyle(
-                  color: isSelected ? AppTheme.primaryOrange : AppTheme.textSecondary,
-                  fontSize: 10,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              child,
-            ],
-          ),
-        ),
       ),
     );
   }

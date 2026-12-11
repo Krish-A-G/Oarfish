@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/app_theme.dart';
+import '../../data/models/control_layout_config.dart';
 import '../../data/models/game.dart';
 import '../../data/models/game_settings.dart';
 import '../../data/models/platform_type.dart';
+import '../../services/game_profile_service.dart';
 import '../../services/game_settings_service.dart';
 import '../../services/settings_service.dart';
 import '../../widgets/confirm_dialog.dart';
@@ -21,8 +23,10 @@ class GameSettingsScreen extends StatefulWidget {
 class _GameSettingsScreenState extends State<GameSettingsScreen> {
   final GameSettingsService _gameSettingsService = GameSettingsService();
   final SettingsService _globalSettings = SettingsService();
+  final GameProfileService _profileService = GameProfileService();
 
   late GameSettings _settings;
+  late ResolvedGameSettings _resolved;
   bool _isLoading = true;
 
   @override
@@ -33,17 +37,23 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
 
   Future<void> _loadSettings() async {
     final settings = await _gameSettingsService.getSettings(widget.game.id);
+    final resolved = await _gameSettingsService.getResolvedSettings(
+      widget.game.id,
+      globalSettings: _globalSettings,
+      game: widget.game,
+    );
     if (mounted) {
       setState(() {
         _settings = settings;
+        _resolved = resolved;
         _isLoading = false;
       });
     }
   }
 
   Future<void> _saveSettings(GameSettings newSettings) async {
-    setState(() => _settings = newSettings);
     await _gameSettingsService.saveSettings(newSettings);
+    await _loadSettings();
   }
 
   Future<void> _openControlLayoutEditor() async {
@@ -51,30 +61,31 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
       context,
       platform: widget.game.platform,
       game: widget.game,
+      layoutMode: _resolved.controlLayoutMode,
     );
-    // Reload settings to refresh custom layout status
     await _loadSettings();
   }
 
   Future<void> _confirmResetControls() async {
+    final mode = _resolved.controlLayoutMode;
     final confirmed = await ConfirmDialog.show(
       context,
-      title: 'Reset Controls to Default?',
+      title: 'Reset ${mode.displayName}?',
       message:
-          'Restore the virtual gamepad controls for "${widget.game.title}" to their default positions and sizes for both portrait and landscape?',
+          'Restore ${mode.displayName} controls for "${widget.game.title}" to default?',
       confirmLabel: 'Reset Controls',
       isDestructive: true,
     );
 
     if (confirmed && mounted) {
-      await _gameSettingsService.resetControlLayout(widget.game.id);
+      await _gameSettingsService.resetControlLayout(widget.game.id, mode: mode);
       await _loadSettings();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Controls restored to default layout'),
+        SnackBar(
+          content: Text('${mode.displayName} layout restored to default'),
           backgroundColor: AppTheme.surfaceElevated,
-          duration: Duration(seconds: 2),
+          duration: const Duration(seconds: 2),
         ),
       );
     }
@@ -107,6 +118,7 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final isNds = widget.game.platform == PlatformType.nds;
+    final recommendation = _profileService.getRecommendation(widget.game);
 
     return Scaffold(
       appBar: AppBar(
@@ -122,7 +134,7 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
           : ListView(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               children: [
-                // 1. Controls (Nintendo DS Only)
+                // 1. Controls Customization (Nintendo DS Only — preserves GBA isolation)
                 if (isNds) ...[
                   _buildSectionHeader('CONTROLS'),
                   GlassCard(
@@ -171,7 +183,105 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
                   const SizedBox(height: 18),
                 ],
 
-                // 2. Screen Layout Section
+                // 2. Control Layout Profile Section (All games)
+                _buildSectionHeader('INPUT PROFILE'),
+                GlassCard(
+                  backgroundColor: AppTheme.surfaceElevated,
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Flexible(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'Control Layout',
+                                  style: TextStyle(
+                                    color: AppTheme.textPrimary,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                                Text(
+                                  _resolved.isUsingPerGameLayoutMode
+                                      ? 'Per-game override'
+                                      : (recommendation.isConfident
+                                          ? 'Global / ${recommendation.reason}'
+                                          : 'Using Global Default'),
+                                  style: const TextStyle(color: AppTheme.textSecondary, fontSize: 11),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          DropdownButton<ControlLayoutMode>(
+                            value: _resolved.controlLayoutMode,
+                            dropdownColor: AppTheme.surfaceElevated,
+                            underline: const SizedBox.shrink(),
+                            style: const TextStyle(
+                              color: AppTheme.primaryOrange,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12,
+                            ),
+                            items: ControlLayoutMode.values
+                                .map((m) => DropdownMenuItem(value: m, child: Text(m.displayName)))
+                                .toList(),
+                            onChanged: (val) {
+                              if (val != null) {
+                                _saveSettings(_settings.copyWith(controlLayoutMode: val));
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                      if (_resolved.isUsingPerGameLayoutMode)
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: TextButton(
+                            onPressed: () =>
+                                _saveSettings(_settings.copyWith(clearControlLayoutMode: true)),
+                            child: const Text(
+                              'Use Global Default',
+                              style: TextStyle(color: AppTheme.textSecondary, fontSize: 11),
+                            ),
+                          ),
+                        ),
+                      if (_resolved.controlLayoutMode != ControlLayoutMode.classic) ...[
+                        const Divider(),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Flexible(
+                              child: Text('POV Target', style: TextStyle(color: AppTheme.textPrimary, fontSize: 13, fontWeight: FontWeight.bold)),
+                            ),
+                            DropdownButton<PovMappingMode>(
+                              value: _resolved.povMappingMode,
+                              dropdownColor: AppTheme.surfaceElevated,
+                              underline: const SizedBox.shrink(),
+                              style: const TextStyle(color: AppTheme.primaryOrange, fontWeight: FontWeight.bold, fontSize: 12),
+                              items: PovMappingMode.values
+                                  .map((m) => DropdownMenuItem(value: m, child: Text(m.displayName)))
+                                  .toList(),
+                              onChanged: (val) {
+                                if (val != null) {
+                                  _saveSettings(_settings.copyWith(povMappingMode: val));
+                                }
+                              },
+                            ),
+                          ],
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+
+                const SizedBox(height: 18),
+
+                // 3. Screen Layout Section
                 _buildSectionHeader('SCREEN'),
                 GlassCard(
                   backgroundColor: AppTheme.surfaceElevated,
@@ -179,16 +289,17 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // Orientation
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          const Text(
-                            'Orientation',
-                            style: TextStyle(
-                              color: AppTheme.textPrimary,
-                              fontSize: 13,
-                              fontWeight: FontWeight.bold,
+                          const Flexible(
+                            child: Text(
+                              'Orientation',
+                              style: TextStyle(
+                                color: AppTheme.textPrimary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
                           ),
                           DropdownButton<String>(
@@ -219,16 +330,17 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
 
                       if (isNds) ...[
                         const Divider(),
-                        // DS Screen Arrangement
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            const Text(
-                              'DS Screens',
-                              style: TextStyle(
-                                color: AppTheme.textPrimary,
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold,
+                            const Flexible(
+                              child: Text(
+                                'DS Screens',
+                                style: TextStyle(
+                                  color: AppTheme.textPrimary,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.bold,
+                                ),
                               ),
                             ),
                             DropdownButton<String>(
@@ -257,16 +369,17 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
                       ],
 
                       const Divider(),
-                      // Screen Scaling
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          const Text(
-                            'Scaling',
-                            style: TextStyle(
-                              color: AppTheme.textPrimary,
-                              fontSize: 13,
-                              fontWeight: FontWeight.bold,
+                          const Flexible(
+                            child: Text(
+                              'Scaling',
+                              style: TextStyle(
+                                color: AppTheme.textPrimary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
                           ),
                           DropdownButton<String>(
@@ -297,7 +410,7 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
 
                 const SizedBox(height: 18),
 
-                // 3. Audio Section
+                // 4. Audio Section
                 _buildSectionHeader('AUDIO'),
                 GlassCard(
                   backgroundColor: AppTheme.surfaceElevated,
@@ -308,12 +421,14 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          const Text(
-                            'Volume',
-                            style: TextStyle(
-                              color: AppTheme.textPrimary,
-                              fontSize: 13,
-                              fontWeight: FontWeight.bold,
+                          const Flexible(
+                            child: Text(
+                              'Volume',
+                              style: TextStyle(
+                                color: AppTheme.textPrimary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
                           ),
                           Text(
@@ -376,7 +491,7 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
 
                 const SizedBox(height: 18),
 
-                // 4. Speed Section
+                // 5. Speed Section
                 _buildSectionHeader('SPEED'),
                 GlassCard(
                   backgroundColor: AppTheme.surfaceElevated,
@@ -387,12 +502,14 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          const Text(
-                            'Fast-Forward Speed',
-                            style: TextStyle(
-                              color: AppTheme.textPrimary,
-                              fontSize: 13,
-                              fontWeight: FontWeight.bold,
+                          const Flexible(
+                            child: Text(
+                              'Fast-Forward Speed',
+                              style: TextStyle(
+                                color: AppTheme.textPrimary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
                           ),
                           DropdownButton<double>(
@@ -405,6 +522,7 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
                               fontSize: 13,
                             ),
                             items: const [
+                              DropdownMenuItem(value: 1.0, child: Text('1.0x (Normal)')),
                               DropdownMenuItem(value: 1.5, child: Text('1.5x')),
                               DropdownMenuItem(value: 2.0, child: Text('2.0x')),
                               DropdownMenuItem(value: 3.0, child: Text('3.0x')),
@@ -444,7 +562,7 @@ class _GameSettingsScreenState extends State<GameSettingsScreen> {
 
                 const SizedBox(height: 24),
 
-                // 5. Reset All Settings
+                // 6. Reset All Settings
                 OutlinedButton.icon(
                   onPressed: _confirmResetAllGameSettings,
                   style: OutlinedButton.styleFrom(

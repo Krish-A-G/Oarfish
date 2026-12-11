@@ -8,6 +8,7 @@ import 'package:pokemon/data/storage/app_storage_manager.dart';
 import 'package:pokemon/features/emulator/emulator_adapter_impl.dart';
 import 'package:pokemon/services/emulator_service.dart';
 import 'package:pokemon/services/save_manager_service.dart';
+import 'package:pokemon/services/save_slot_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -141,9 +142,9 @@ void main() {
       expect(importedBytes.first, equals(0xAA));
       expect(importedBytes.last, equals(0xAA));
 
-      // Slot 2 must remain completely untouched
-      final slot2 = await db.getSaveSlot(game.id, 2);
-      expect(slot2!.isOccupied, isFalse);
+      // Create Instance 2 explicitly (1-instance default in V2) and ensure it stays untouched
+      final slot2 = await SaveSlotService().addInstance(game);
+      expect(slot2.isOccupied, isFalse);
       expect(await File(slot2.batterySavePath).exists(), isFalse);
     });
   });

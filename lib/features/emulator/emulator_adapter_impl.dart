@@ -3,7 +3,9 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 import '../../data/models/platform_type.dart';
+import '../../data/storage/app_storage_manager.dart';
 import '../../services/native_emulator_bridge.dart';
+import '../../services/saf_bridge.dart';
 import 'emulator_adapter.dart';
 
 /// Key bitmask constants for GBA and NDS input mapping
@@ -79,8 +81,16 @@ class PokeVaultCoreAdapter implements EmulatorCoreAdapter {
   Stream<FrameData> get frameStream => _frameController.stream;
 
   @override
-  Future<void> initialize({String? biosDir, bool directBoot = true}) async {
-    await NativeEmulatorBridge.initCore(platform, biosDir: biosDir, directBoot: directBoot);
+  Future<void> initialize({String? biosDir, String? saveDir, bool directBoot = true}) async {
+    final initialized = await NativeEmulatorBridge.initCore(
+      platform,
+      biosDir: biosDir,
+      saveDir: saveDir,
+      directBoot: directBoot,
+    );
+    if (!initialized && NativeEmulatorBridge.isNativeSupported) {
+      throw StateError('Failed to initialize native emulator core for ${platform.name}.');
+    }
     final textures = await NativeEmulatorBridge.createSurfaces(platform);
     if (textures != null) {
       _topTextureId = textures['topTextureId'];
@@ -89,11 +99,21 @@ class PokeVaultCoreAdapter implements EmulatorCoreAdapter {
   }
 
   @override
-  Future<bool> loadRom(String romFilePath, {String? savPath}) async {
-    final file = File(romFilePath);
-    if (!await file.exists()) return false;
+  Future<bool> loadRom(
+    String romFilePath, {
+    String? savPath,
+    String? romDisplayName,
+  }) async {
+    if (!romFilePath.startsWith('content://')) {
+      final file = File(romFilePath);
+      if (!await file.exists()) return false;
+    }
     _loadedRomPath = romFilePath;
-    return await NativeEmulatorBridge.loadRom(romFilePath, savPath: savPath);
+    return await NativeEmulatorBridge.loadRom(
+      romFilePath,
+      savPath: savPath,
+      romDisplayName: romDisplayName,
+    );
   }
 
   @override
@@ -132,6 +152,7 @@ class PokeVaultCoreAdapter implements EmulatorCoreAdapter {
 
   @override
   void setInputKeys(int keyMask) {
+    if (_currentKeyMask == keyMask) return;
     _currentKeyMask = keyMask;
     NativeEmulatorBridge.setKeys(keyMask);
   }
@@ -152,6 +173,10 @@ class PokeVaultCoreAdapter implements EmulatorCoreAdapter {
 
   void _startEmulationLoop() {
     _loopTimer?.cancel();
+    _loopTimer = null;
+    // When native hardware SurfaceTexture is active, C++ emulationLoop presents directly to ANativeWindow.
+    // Do not waste CPU/RAM waking a 60Hz Dart Timer unnecessarily.
+    if (_topTextureId != null) return;
     // In headless Flutter test harness, skip 60 FPS timer to prevent fake clock saturation
     if (Platform.environment.containsKey('FLUTTER_TEST')) {
       return;
@@ -253,12 +278,7 @@ class PokeVaultCoreAdapter implements EmulatorCoreAdapter {
   @override
   Future<bool> saveBattery(String destinationPath) async {
     if (NativeEmulatorBridge.isNativeSupported) {
-      final nativeSaved = await NativeEmulatorBridge.saveBattery(destinationPath);
-      if (!nativeSaved) {
-        // Native save failed; do NOT overwrite any existing save file with empty zeros!
-        return File(destinationPath).existsSync();
-      }
-      return true;
+      return await NativeEmulatorBridge.saveBattery(destinationPath);
     } else {
       // Headless / test environment: create placeholder only if no save file exists
       final target = File(destinationPath);
@@ -272,8 +292,17 @@ class PokeVaultCoreAdapter implements EmulatorCoreAdapter {
 
   @override
   Future<bool> loadBattery(String sourcePath) async {
-    final file = File(sourcePath);
-    if (!await file.exists()) return false;
+    if (sourcePath.isEmpty) return false;
+    if (AppStorageManager.isSafSaveRef(sourcePath)) {
+      if (!await SafBridge.saveExistsAndNonEmpty(sourcePath)) {
+        return false;
+      }
+    } else {
+      final file = File(sourcePath);
+      if (!await file.exists() || await file.length() == 0) {
+        return false;
+      }
+    }
     return await NativeEmulatorBridge.loadBattery(sourcePath);
   }
 

@@ -496,7 +496,7 @@ void main() {
   group('5. General Settings Architecture & Persistence', () {
     test('Settings service updates and persists volume, speed, orientation, brightness', () async {
       expect(settings.audioVolume, 1.0);
-      expect(settings.defaultFastForwardSpeed, 2.0);
+      expect(settings.defaultFastForwardSpeed, 1.0);
       expect(settings.defaultOrientation, 'auto');
       expect(settings.gameplayBrightness, 1.0);
       expect(settings.hapticsEnabled, true);
@@ -567,13 +567,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Edit Controls (Portrait)'), findsOneWidget);
-      expect(find.text('D-Pad'), findsOneWidget);
-      expect(find.text('Action Buttons'), findsOneWidget);
+      expect(find.byIcon(Icons.arrow_drop_up), findsOneWidget);
+      expect(find.text('A'), findsOneWidget);
       expect(find.text('Save'), findsOneWidget);
       expect(find.text('Reset'), findsOneWidget);
 
-      // Drag D-pad handle
-      final dpadFinder = find.text('D-Pad');
+      // Drag D-pad up arrow directly
+      final dpadFinder = find.byIcon(Icons.arrow_drop_up);
       await tester.drag(dpadFinder, const Offset(30, -20));
       await tester.pump();
 

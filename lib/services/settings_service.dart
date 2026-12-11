@@ -16,13 +16,21 @@ class SettingsService extends ChangeNotifier {
   static const String _keyDefaultOrientation = 'setting_default_orientation';
   static const String _keyGameplayBrightness = 'setting_gameplay_brightness';
   static const String _keyControlLayout = 'setting_control_layout';
+  static const String _keyDefaultControlLayoutMode = 'setting_default_control_layout_mode';
+  static const String _keyHasCustomDefaultControlLayoutMode = 'setting_has_custom_default_control_layout_mode';
+  static const String _keyRomFolderUri = 'setting_rom_folder_uri';
+  static const String _keyIncludeSubfolders = 'setting_rom_include_subfolders';
 
   double _audioVolume = 1.0;
-  double _defaultFastForwardSpeed = 2.0;
+  double _defaultFastForwardSpeed = 1.0;
   bool _hapticsEnabled = true;
   String _defaultOrientation = 'auto'; // 'auto', 'portrait', 'landscape'
   double _gameplayBrightness = 1.0;
   ControlLayoutConfig _controlLayout = ControlLayoutConfig.defaults();
+  ControlLayoutMode _defaultControlLayoutMode = ControlLayoutMode.classic;
+  bool _hasCustomDefaultControlLayoutMode = false;
+  String? _romFolderUri;
+  bool _includeSubfolders = true;
   bool _isInitialized = false;
 
   bool get isInitialized => _isInitialized;
@@ -32,16 +40,28 @@ class SettingsService extends ChangeNotifier {
   String get defaultOrientation => _defaultOrientation;
   double get gameplayBrightness => _gameplayBrightness;
   ControlLayoutConfig get controlLayout => _controlLayout;
+  ControlLayoutMode get defaultControlLayoutMode => _defaultControlLayoutMode;
+  bool get hasCustomDefaultControlLayoutMode => _hasCustomDefaultControlLayoutMode;
+  String? get romFolderUri => _romFolderUri;
+  bool get includeSubfolders => _includeSubfolders;
+  bool get hasRomFolder => _romFolderUri != null && _romFolderUri!.isNotEmpty;
 
   Future<void> initialize() async {
     if (_isInitialized) return;
     try {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await SharedPreferences.getInstance()
+          .timeout(const Duration(milliseconds: 300));
       _audioVolume = prefs.getDouble(_keyAudioVolume)?.clamp(0.0, 1.0) ?? 1.0;
-      _defaultFastForwardSpeed = prefs.getDouble(_keyFastForwardSpeed) ?? 2.0;
+      _defaultFastForwardSpeed = prefs.getDouble(_keyFastForwardSpeed) ?? 1.0;
       _hapticsEnabled = prefs.getBool(_keyHapticsEnabled) ?? true;
       _defaultOrientation = prefs.getString(_keyDefaultOrientation) ?? 'auto';
       _gameplayBrightness = prefs.getDouble(_keyGameplayBrightness)?.clamp(0.2, 1.0) ?? 1.0;
+
+      final modeStr = prefs.getString(_keyDefaultControlLayoutMode);
+      _defaultControlLayoutMode = ControlLayoutMode.fromString(modeStr);
+      _hasCustomDefaultControlLayoutMode = prefs.getBool(_keyHasCustomDefaultControlLayoutMode) ?? false;
+      _romFolderUri = prefs.getString(_keyRomFolderUri);
+      _includeSubfolders = prefs.getBool(_keyIncludeSubfolders) ?? true;
 
       final layoutJson = prefs.getString(_keyControlLayout);
       if (layoutJson != null && layoutJson.isNotEmpty) {
@@ -74,7 +94,8 @@ class SettingsService extends ChangeNotifier {
   }
 
   Future<void> setDefaultFastForwardSpeed(double speed) async {
-    final validated = [1.5, 2.0, 3.0, 4.0, 8.0].contains(speed) ? speed : 2.0;
+    final validated =
+        [1.0, 1.5, 2.0, 3.0, 4.0, 8.0].contains(speed) ? speed : 1.0;
     _defaultFastForwardSpeed = validated;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_keyFastForwardSpeed, validated);
@@ -94,6 +115,15 @@ class SettingsService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_keyDefaultOrientation, orientation);
     applyOrientation();
+    notifyListeners();
+  }
+
+  Future<void> setDefaultControlLayoutMode(ControlLayoutMode mode) async {
+    _defaultControlLayoutMode = mode;
+    _hasCustomDefaultControlLayoutMode = true;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyDefaultControlLayoutMode, mode.name);
+    await prefs.setBool(_keyHasCustomDefaultControlLayoutMode, true);
     notifyListeners();
   }
 
@@ -142,6 +172,24 @@ class SettingsService extends ChangeNotifier {
     _controlLayout = ControlLayoutConfig.defaults();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_keyControlLayout);
+    notifyListeners();
+  }
+
+  Future<void> setRomFolderUri(String? uri) async {
+    _romFolderUri = (uri != null && uri.isNotEmpty) ? uri : null;
+    final prefs = await SharedPreferences.getInstance();
+    if (_romFolderUri == null) {
+      await prefs.remove(_keyRomFolderUri);
+    } else {
+      await prefs.setString(_keyRomFolderUri, _romFolderUri!);
+    }
+    notifyListeners();
+  }
+
+  Future<void> setIncludeSubfolders(bool include) async {
+    _includeSubfolders = include;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyIncludeSubfolders, include);
     notifyListeners();
   }
 }

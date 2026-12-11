@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -6,6 +7,7 @@ import '../core/constants/app_constants.dart';
 import '../data/database/app_database.dart';
 import '../data/models/save_backup.dart';
 import '../data/storage/app_storage_manager.dart';
+import 'saf_bridge.dart';
 
 class BackupService {
   static final BackupService _instance = BackupService._internal();
@@ -16,7 +18,7 @@ class BackupService {
   final AppDatabase _db = AppDatabase();
   final Uuid _uuid = const Uuid();
 
-  /// Creates a backup of the current battery save for a specific slot
+  /// Creates a backup of the current battery save for a specific instance
   Future<SaveBackup?> createBackup({
     required String slotId,
     required BackupType backupType,
@@ -24,13 +26,11 @@ class BackupService {
     final slot = await _db.getSaveSlotById(slotId);
     if (slot == null) return null;
 
-    final currentSave = File(slot.batterySavePath);
-    if (!currentSave.existsSync()) return null;
+    final saveBytes = await SafBridge.readSaveBytes(slot.batterySavePath);
+    if (saveBytes == null || saveBytes.isEmpty) return null;
 
-    final fileSize = currentSave.lengthSync();
-    if (fileSize == 0) return null;
-
-    final sha256Hash = await _storage.computeSha256(currentSave);
+    final fileSize = saveBytes.length;
+    final sha256Hash = sha256.convert(saveBytes).toString();
 
     // Prevent redundant consecutive duplicates
     final existingBackups = await _db.getBackupsForSlot(slotId);
@@ -39,12 +39,13 @@ class BackupService {
     }
 
     final timestampStr = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
-    final backupFileName = 'backup_${backupType.name}_$timestampStr.sav';
+    final ext = p.extension(slot.batterySavePath).toLowerCase() == '.dsv' ? '.dsv' : '.sav';
+    final backupFileName = 'backup_${backupType.name}_$timestampStr$ext';
     final backupDir = _storage.getSaveSlotBackupDirectory(slot.gameId, slot.slotNumber);
     final targetBackupFile = File(p.join(backupDir.path, backupFileName));
 
-    // Atomically copy file to backups directory
-    await _storage.atomicCopyFile(currentSave, targetBackupFile);
+    // Atomically write snapshot bytes to internal backups directory
+    await _storage.atomicWriteBytes(targetBackupFile, saveBytes);
 
     final backup = SaveBackup(
       id: _uuid.v4(),
@@ -84,14 +85,20 @@ class BackupService {
       throw StateError('Slot ${backupToRestore.slotId} not found in database.');
     }
 
-    final currentSave = File(slot.batterySavePath);
     // Create safety snapshot of current save if it exists and has content
-    if (await currentSave.exists() && await currentSave.length() > 0) {
+    if (await SafBridge.saveExistsAndNonEmpty(slot.batterySavePath)) {
       await createBackup(slotId: slot.id, backupType: BackupType.manual);
     }
 
-    // Atomically copy backup over active save
-    await _storage.atomicCopyFile(backupFile, currentSave);
+    // Atomically write backup bytes back to the instance save destination (SAF or local)
+    final backupBytes = await backupFile.readAsBytes();
+    final writeRes = await SafBridge.writeSaveBytesAtomic(slot.batterySavePath, backupBytes);
+    if (!writeRes.ok) {
+      throw FileSystemException(
+        writeRes.error ?? 'Failed to restore backup into ${slot.batterySavePath}',
+        slot.batterySavePath,
+      );
+    }
 
     // Update slot updated_at and ensure marked occupied
     await _db.updateSaveSlot(slot.copyWith(

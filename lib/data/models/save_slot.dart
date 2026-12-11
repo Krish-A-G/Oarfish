@@ -1,7 +1,7 @@
 class SaveSlot {
   final String id; // format: "${gameId}_slot_${slotNumber}"
   final String gameId;
-  final int slotNumber; // 1, 2, 3, or 4
+  final int slotNumber; // Dynamic instance number >= 1 (unlimited)
   final String batterySavePath;
   final DateTime createdAt;
   final DateTime updatedAt;
@@ -19,7 +19,18 @@ class SaveSlot {
     this.isOccupied = false,
   });
 
-  String get displayName => 'Slot $slotNumber';
+  String get displayName => 'Instance $slotNumber';
+
+  String get saveFileDisplayName {
+    if (batterySavePath.startsWith('safsave::')) {
+      final sep = batterySavePath.lastIndexOf('::');
+      if (sep >= 0 && sep + 2 < batterySavePath.length) {
+        return batterySavePath.substring(sep + 2);
+      }
+    }
+    final slash = batterySavePath.lastIndexOf(RegExp(r'[/\\]'));
+    return slash >= 0 ? batterySavePath.substring(slash + 1) : batterySavePath;
+  }
 
   String get formattedPlaytime {
     final hours = playtimeSeconds ~/ 3600;

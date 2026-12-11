@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:path/path.dart' as p;
 import '../data/models/platform_type.dart';
 import '../data/storage/app_storage_manager.dart';
 
@@ -74,8 +75,48 @@ class RomMetadataService {
     'IRD2': 'Pokémon White 2 (Europe)',
   };
 
-  /// Parses ROM metadata from a given file
-  Future<RomMetadata> parseRom(File file) async {
+  /// Extracts metadata + fast partial fingerprint (reads at most ~128 KB instead of the whole ROM).
+  Future<RomMetadata> parseFromReader({
+    required String romDisplayName,
+    required int fileSize,
+    required Future<Uint8List?> Function(int offset, int length) readRange,
+  }) async {
+    final ext = p.extension(romDisplayName).toLowerCase();
+    final PlatformType platform;
+    if (ext == '.gba') {
+      platform = PlatformType.gba;
+    } else if (ext == '.nds') {
+      platform = PlatformType.nds;
+    } else {
+      throw ArgumentError('Unsupported ROM file extension: $ext');
+    }
+
+    final headerBytes = await readRange(0, 512) ?? Uint8List(0);
+    final tailOffset = fileSize > 65536 ? fileSize - 65536 : 0;
+    final headChunk = await readRange(0, fileSize < 65536 ? fileSize : 65536) ?? Uint8List(0);
+    final tailChunk = fileSize > 65536 ? (await readRange(tailOffset, 65536) ?? Uint8List(0)) : Uint8List(0);
+
+    final sizeData = ByteData(8)..setInt64(0, fileSize, Endian.little);
+    final fingerprintBuf = Uint8List(8 + headChunk.length + tailChunk.length)
+      ..setRange(0, 8, sizeData.buffer.asUint8List())
+      ..setRange(8, 8 + headChunk.length, headChunk)
+      ..setRange(8 + headChunk.length, 8 + headChunk.length + tailChunk.length, tailChunk);
+    final fingerprintHash = AppStorageManager().computeBytesSha256(fingerprintBuf);
+
+    return _parseHeaderMetadata(
+      headerBytes: headerBytes,
+      fileName: romDisplayName,
+      platform: platform,
+      hash: fingerprintHash,
+      fileSize: fileSize,
+    );
+  }
+
+  /// Parses ROM metadata from a given file using streaming chunked SHA-256
+  Future<RomMetadata> parseRom(
+    File file, {
+    void Function(int bytesProcessed, int totalBytes)? onHashProgress,
+  }) async {
     if (!await file.exists()) {
       throw FileSystemException('ROM file does not exist', file.path);
     }
@@ -91,7 +132,10 @@ class RomMetadataService {
     }
 
     final fileSize = await file.length();
-    final sha256Hash = await AppStorageManager().computeSha256(file);
+    final sha256Hash = await AppStorageManager().computeSha256(
+      file,
+      onProgress: onHashProgress,
+    );
 
     // Read header bytes (first 512 bytes is sufficient for both GBA and NDS)
     final raf = await file.open(mode: FileMode.read);
@@ -102,15 +146,27 @@ class RomMetadataService {
       await raf.close();
     }
 
+    return _parseHeaderMetadata(
+      headerBytes: headerBytes,
+      fileName: file.path,
+      platform: platform,
+      hash: sha256Hash,
+      fileSize: fileSize,
+    );
+  }
+
+  RomMetadata _parseHeaderMetadata({
+    required Uint8List headerBytes,
+    required String fileName,
+    required PlatformType platform,
+    required String hash,
+    required int fileSize,
+  }) {
     String extractedTitle;
     String? gameCode;
     String? makerCode;
 
     if (platform == PlatformType.gba) {
-      // GBA header:
-      // Offset 0xA0 - 0xAB: 12-byte Game Title
-      // Offset 0xAC - 0xAF: 4-byte Game Code
-      // Offset 0xB0 - 0xB1: 2-byte Maker Code
       if (headerBytes.length >= 0xB2) {
         final titleBytes = headerBytes.sublist(0xA0, 0xAC);
         extractedTitle = _cleanAscii(titleBytes);
@@ -119,13 +175,9 @@ class RomMetadataService {
         final makerBytes = headerBytes.sublist(0xB0, 0xB2);
         makerCode = _cleanAscii(makerBytes);
       } else {
-        extractedTitle = _filenameWithoutExtension(file.path);
+        extractedTitle = _filenameWithoutExtension(fileName);
       }
     } else {
-      // NDS header:
-      // Offset 0x00 - 0x0B: 12-byte Game Title
-      // Offset 0x0C - 0x0F: 4-byte Game Code
-      // Offset 0x10 - 0x11: 2-byte Maker Code
       if (headerBytes.length >= 0x12) {
         final titleBytes = headerBytes.sublist(0x00, 0x0C);
         extractedTitle = _cleanAscii(titleBytes);
@@ -134,16 +186,15 @@ class RomMetadataService {
         final makerBytes = headerBytes.sublist(0x10, 0x12);
         makerCode = _cleanAscii(makerBytes);
       } else {
-        extractedTitle = _filenameWithoutExtension(file.path);
+        extractedTitle = _filenameWithoutExtension(fileName);
       }
     }
 
-    // Check if known official game
     String finalTitle = extractedTitle;
     if (gameCode != null && _knownPokemonGames.containsKey(gameCode)) {
       finalTitle = _knownPokemonGames[gameCode]!;
     } else if (finalTitle.trim().isEmpty) {
-      finalTitle = _filenameWithoutExtension(file.path);
+      finalTitle = _filenameWithoutExtension(fileName);
     }
 
     return RomMetadata(
@@ -151,7 +202,7 @@ class RomMetadataService {
       gameCode: gameCode,
       makerCode: makerCode,
       platform: platform,
-      sha256Hash: sha256Hash,
+      sha256Hash: hash,
       fileSize: fileSize,
     );
   }

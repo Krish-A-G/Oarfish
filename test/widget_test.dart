@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pokemon/data/database/app_database.dart';
 import 'package:pokemon/data/storage/app_storage_manager.dart';
 import 'package:pokemon/main.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
@@ -14,6 +15,7 @@ void main() {
 
   setUp(() async {
     testDir = await Directory.systemTemp.createTemp('pokevault_ui_test_');
+    SharedPreferences.setMockInitialValues({});
     final storage = AppStorageManager();
     await storage.initialize(customBaseDir: testDir);
 
@@ -42,9 +44,9 @@ void main() {
     });
     await tester.pump();
 
-    // Verify Library screen is the default landing screen
+    // Verify Library screen is the default landing screen with ROM folder onboarding
     expect(find.text('Oarfish'), findsOneWidget);
-    expect(find.text('Your Library is Empty'), findsOneWidget);
-    expect(find.text('Import ROM'), findsOneWidget);
+    expect(find.text('Select ROM Folder'), findsOneWidget);
+    expect(find.text('Select Folder'), findsOneWidget);
   });
 }

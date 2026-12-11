@@ -1,11 +1,14 @@
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:uuid/uuid.dart';
 import '../data/database/app_database.dart';
 import '../data/models/game.dart';
 import '../data/models/save_backup.dart';
 import '../data/models/save_slot.dart';
 import '../data/storage/app_storage_manager.dart';
 import 'backup_service.dart';
+import 'saf_bridge.dart';
 import 'save_manager_service.dart';
 
 class SaveSlotService extends ChangeNotifier {
@@ -17,34 +20,127 @@ class SaveSlotService extends ChangeNotifier {
   final AppStorageManager _storage = AppStorageManager();
   final BackupService _backupService = BackupService();
   final SaveManagerService _saveManager = SaveManagerService();
+  final Uuid _uuid = const Uuid();
 
-  /// Gets all 4 slots for a given game
+  /// Gets all dynamic instances for a given game ordered by instance number.
   Future<List<SaveSlot>> getSlotsForGame(String gameId) async {
     return await _db.getSaveSlotsForGame(gameId);
   }
 
-  /// Option A: Start New Game in a Slot
-  /// Ensures an initialized empty/fresh environment, clears old save if present (with safety backup),
-  /// and marks the slot occupied.
+  /// Creates a new save instance with a stable, permanently increasing instance number
+  /// (`maxExisting + 1`, or `1` if none exist) mapped to `<RomStem> <N>I.<sav|dsv>`.
+  /// Never renumbers existing instances and never copies another instance's save data.
+  Future<SaveSlot> addInstance(Game game) async {
+    final existing = await _db.getSaveSlotsForGame(game.id);
+    var nextNumber = existing.isEmpty
+        ? 1
+        : existing.map((s) => s.slotNumber).reduce(max) + 1;
+
+    // Never collide with an existing untracked file on disk if user added one manually.
+    var resolvedPath = _storage.resolveInstanceSavePath(game, nextNumber);
+    while (await SafBridge.saveExistsAndNonEmpty(resolvedPath)) {
+      nextNumber++;
+      resolvedPath = _storage.resolveInstanceSavePath(game, nextNumber);
+    }
+
+    final now = DateTime.now();
+    final slot = SaveSlot(
+      id: _uuid.v4(),
+      gameId: game.id,
+      slotNumber: nextNumber,
+      batterySavePath: resolvedPath,
+      createdAt: now,
+      updatedAt: now,
+      isOccupied: false,
+    );
+
+    await _db.insertSaveSlot(slot);
+    notifyListeners();
+    return slot;
+  }
+
+  /// Touches [instanceNumber]'s `updatedAt` timestamp so it becomes the active/latest instance.
+  Future<void> setActiveInstance(String gameId, int instanceNumber) async {
+    final slot = await _db.getSaveSlot(gameId, instanceNumber);
+    if (slot == null) return;
+    await _db.updateSaveSlot(slot.copyWith(updatedAt: DateTime.now()));
+    notifyListeners();
+  }
+
+  /// Permanently deletes an instance record (and optionally its alongside `.sav`/`.dsv` file)
+  /// without renumbering any remaining instances.
+  Future<void> deleteInstance({
+    required Game game,
+    required int instanceNumber,
+    bool deleteSaveFile = true,
+  }) async {
+    final slot = await _db.getSaveSlot(game.id, instanceNumber);
+    if (slot == null) return;
+
+    if (deleteSaveFile) {
+      if (await SafBridge.saveExistsAndNonEmpty(slot.batterySavePath)) {
+        try {
+          await _backupService.createBackup(
+            slotId: slot.id,
+            backupType: BackupType.resetSafety,
+          );
+        } catch (_) {}
+      }
+      final delRes = await SafBridge.deleteSaveFile(slot.batterySavePath);
+      if (!delRes.ok) {
+        throw FileSystemException(
+          delRes.error ?? 'Failed to delete save file ${slot.saveFileDisplayName}',
+          slot.batterySavePath,
+        );
+      }
+    }
+
+    final coreDir = _storage.getIsolatedSaveDir(game.id, instanceNumber);
+    if (await coreDir.exists()) {
+      await coreDir.delete(recursive: true);
+    }
+
+    await _db.deleteSaveSlotById(slot.id);
+    notifyListeners();
+  }
+
+  /// Starts a fresh playthrough in an empty instance.
+  /// Never silently deletes an existing non-empty save unless [overwriteExisting] is true.
   Future<SaveSlot> startNewGame({
     required Game game,
     required int slotNumber,
+    bool overwriteExisting = false,
   }) async {
     final slot = await _db.getSaveSlot(game.id, slotNumber);
-    if (slot == null) throw StateError('Slot $slotNumber not found for game ${game.id}');
+    if (slot == null) throw StateError('Instance $slotNumber not found for game ${game.id}');
 
-    final saveFile = File(slot.batterySavePath);
-
-    // If slot previously had an active save, back it up safely
-    if (slot.isOccupied && saveFile.existsSync() && saveFile.lengthSync() > 0) {
+    // Never silently destroy an externally placed/existing save on disk!
+    if (await SafBridge.saveExistsAndNonEmpty(slot.batterySavePath)) {
+      if (!overwriteExisting) {
+        await _db.updateSaveSlot(slot.copyWith(isOccupied: true, updatedAt: DateTime.now()));
+        notifyListeners();
+        throw StateError(
+          'Existing save file found (${slot.saveFileDisplayName}). Use Continue to load your save.',
+        );
+      }
       await _backupService.createBackup(
         slotId: slot.id,
         backupType: BackupType.preImport,
       );
-      await _storage.safeDeleteFile(saveFile);
+      final delRes = await SafBridge.deleteSaveFile(slot.batterySavePath);
+      if (!delRes.ok) {
+        throw FileSystemException(
+          delRes.error ?? 'Unable to clear previous save file ${slot.saveFileDisplayName}',
+          slot.batterySavePath,
+        );
+      }
     }
 
-    // Write a clean zero-byte or fresh initialized save file
+    final coreDir = _storage.getIsolatedSaveDir(game.id, slotNumber);
+    if (await coreDir.exists()) {
+      await coreDir.delete(recursive: true);
+    }
+
     final updatedSlot = slot.copyWith(
       isOccupied: true,
       playtimeSeconds: 0,
@@ -52,7 +148,7 @@ class SaveSlotService extends ChangeNotifier {
     );
 
     await _db.updateSaveSlot(updatedSlot);
-    notifyListeners();
+    await setActiveInstance(game.id, slotNumber);
     return updatedSlot;
   }
 
@@ -86,7 +182,7 @@ class SaveSlotService extends ChangeNotifier {
     );
   }
 
-  /// Resets a slot back to empty state. Creates a safety backup first if occupied.
+  /// Resets an instance back to empty state. Creates a safety backup first if occupied.
   Future<void> resetSlot({
     required String gameId,
     required int slotNumber,
@@ -94,13 +190,23 @@ class SaveSlotService extends ChangeNotifier {
     final slot = await _db.getSaveSlot(gameId, slotNumber);
     if (slot == null) return;
 
-    final saveFile = File(slot.batterySavePath);
-    if (slot.isOccupied && saveFile.existsSync() && saveFile.lengthSync() > 0) {
+    if (await SafBridge.saveExistsAndNonEmpty(slot.batterySavePath)) {
       await _backupService.createBackup(
         slotId: slot.id,
         backupType: BackupType.resetSafety,
       );
-      await _storage.safeDeleteFile(saveFile);
+      final delRes = await SafBridge.deleteSaveFile(slot.batterySavePath);
+      if (!delRes.ok) {
+        throw FileSystemException(
+          delRes.error ?? 'Failed to delete save file for Instance $slotNumber',
+          slot.batterySavePath,
+        );
+      }
+    }
+
+    final coreDir = _storage.getIsolatedSaveDir(gameId, slotNumber);
+    if (await coreDir.exists()) {
+      await coreDir.delete(recursive: true);
     }
 
     await _db.resetSaveSlot(gameId, slotNumber);

@@ -9,6 +9,11 @@
 #include <atomic>
 #include <mutex>
 #include <chrono>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#include <errno.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <SLES/OpenSLES.h>
@@ -88,10 +93,19 @@ struct retro_log_callback {
     retro_log_printf_t log;
 };
 
+struct retro_system_info {
+    const char *library_name;
+    const char *library_version;
+    const char *valid_extensions;
+    bool need_fullpath;
+    bool block_extract;
+};
+
 // Core Function Pointers
 typedef void (*retro_init_t)(void);
 typedef void (*retro_deinit_t)(void);
 typedef unsigned (*retro_api_version_t)(void);
+typedef void (*retro_get_system_info_t)(struct retro_system_info *info);
 typedef void (*retro_set_environment_t)(retro_environment_t);
 typedef void (*retro_set_video_refresh_t)(retro_video_refresh_t);
 typedef void (*retro_set_audio_sample_t)(retro_audio_sample_t);
@@ -110,6 +124,7 @@ typedef bool (*retro_unserialize_t)(const void *data, size_t size);
 static void* sCoreHandle = nullptr;
 static retro_init_t sCoreInit = nullptr;
 static retro_deinit_t sCoreDeinit = nullptr;
+static retro_get_system_info_t sCoreGetSystemInfo = nullptr;
 static retro_set_environment_t sCoreSetEnvironment = nullptr;
 static retro_set_video_refresh_t sCoreSetVideoRefresh = nullptr;
 static retro_set_audio_sample_t sCoreSetAudioSample = nullptr;
@@ -141,10 +156,47 @@ static unsigned sCurrentWidth = 0;
 static unsigned sCurrentHeight = 0;
 static bool sGameLoaded = false;
 static std::string sSystemDir = "";
+static std::string sSaveDir = "";
 
 // Active Paths for ROM and Battery Save Synchronization
 static std::string sActiveRomPath = "";
 static std::string sActiveSlotSavPath = "";
+static std::string sLastSaveError = "";
+static std::string sEphemeralCoreSaveRoot = "";
+static uint64_t sLastSyncedSramHash = 0;
+static bool sHasSyncedSramHash = false;
+static long long sLastMelonSavMtimeNs = 0;
+static off_t sLastMelonSavSize = 0;
+static std::atomic<int> sGameMode{0}; // 0=standard/unsupported, 2=performance, 3=battery
+
+static JavaVM* sJavaVm = nullptr;
+static jclass sBridgeClassGlobalRef = nullptr;
+
+class JniEnvScope {
+public:
+    JNIEnv* env = nullptr;
+    bool attached = false;
+
+    JniEnvScope() {
+        if (!sJavaVm) return;
+        jint status = sJavaVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+        if (status == JNI_EDETACHED) {
+            if (sJavaVm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+                attached = true;
+            } else {
+                env = nullptr;
+            }
+        } else if (status != JNI_OK) {
+            env = nullptr;
+        }
+    }
+
+    ~JniEnvScope() {
+        if (attached && sJavaVm) {
+            sJavaVm->DetachCurrentThread();
+        }
+    }
+};
 
 // Native Surface Rendering (ANativeWindow)
 static ANativeWindow* sWindowTop = nullptr;
@@ -389,25 +441,382 @@ static void resumeAudioEngine() {
 }
 
 // ==============================================================================
-// Battery Save Synchronization Helpers
+// Battery Save Synchronization & Atomic POSIX Persistence Helpers
 // ==============================================================================
+static std::string getParentDir(const std::string& path) {
+    size_t pos = path.find_last_of("/\\");
+    if (pos == std::string::npos) return "";
+    return path.substr(0, pos);
+}
+
+static bool ensureDirRecursive(const std::string& dirPath) {
+    if (dirPath.empty()) return false;
+    struct stat st;
+    if (stat(dirPath.c_str(), &st) == 0) {
+        return S_ISDIR(st.st_mode);
+    }
+    std::string parent = getParentDir(dirPath);
+    if (!parent.empty() && parent != dirPath) {
+        ensureDirRecursive(parent);
+    }
+    if (mkdir(dirPath.c_str(), 0755) == 0 || errno == EEXIST) {
+        return true;
+    }
+    return false;
+}
+
+static bool isSafSaveRef(const std::string& path) {
+    return path.rfind("safsave::", 0) == 0;
+}
+
+static std::string deriveIsolatedSaveDir(const std::string& savPath, const std::string& workRoot) {
+    const std::string& fallbackRoot = !workRoot.empty() ? workRoot : sSystemDir;
+    if (savPath.empty()) return fallbackRoot;
+
+    if (isSafSaveRef(savPath)) {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : savPath) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        char hexBuf[32];
+        snprintf(hexBuf, sizeof(hexBuf), "%016llx", (unsigned long long)h);
+        std::string coreDir = fallbackRoot + "/saf_" + std::string(hexBuf);
+        if (ensureDirRecursive(coreDir)) {
+            return coreDir;
+        }
+        return fallbackRoot;
+    }
+
+    std::string parent = getParentDir(savPath);
+    size_t slash = savPath.find_last_of("/\\");
+    std::string fname = (slash == std::string::npos) ? savPath : savPath.substr(slash + 1);
+    size_t dot = fname.find_last_of('.');
+    std::string slotName = (dot == std::string::npos) ? fname : fname.substr(0, dot);
+    std::string coreDir = parent + "/" + slotName + "_core";
+    if (ensureDirRecursive(coreDir)) {
+        return coreDir;
+    }
+    return fallbackRoot;
+}
+
 static std::string getMelonSavePath(const std::string& romPath) {
-    if (romPath.empty() || sSystemDir.empty()) return "";
+    const std::string& saveRoot = !sSaveDir.empty() ? sSaveDir : sSystemDir;
+    if (romPath.empty() || saveRoot.empty()) return "";
     size_t lastSlash = romPath.find_last_of("/\\");
     std::string filename = (lastSlash == std::string::npos) ? romPath : romPath.substr(lastSlash + 1);
     size_t lastDot = filename.find_last_of('.');
     std::string basename = (lastDot == std::string::npos) ? filename : filename.substr(0, lastDot);
-    return sSystemDir + "/" + basename + ".sav";
+    return saveRoot + "/" + basename + ".sav";
 }
 
-static bool copyFileContents(const std::string& src, const std::string& dst) {
-    std::ifstream in(src, std::ios::binary);
-    if (!in.is_open()) return false;
-    std::ofstream out(dst, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return false;
-    out << in.rdbuf();
-    out.flush();
+static bool fileExistsNonEmpty(const std::string& path, off_t* outSize = nullptr) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) return false;
+    if (outSize) *outSize = st.st_size;
+    return st.st_size > 0;
+}
+
+static bool isBufferUniform(const uint8_t* data, size_t size) {
+    if (data == nullptr || size == 0) return true;
+    uint8_t first = data[0];
+    if (first != 0x00 && first != 0xFF) return false;
+    for (size_t i = 1; i < size; ++i) {
+        if (data[i] != first) return false;
+    }
     return true;
+}
+
+static uint64_t computeFnv1a64(const uint8_t* data, size_t size) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= data[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static void cleanupInterruptedTemps(const std::string& dirPath) {
+    if (dirPath.empty()) return;
+    DIR* dir = opendir(dirPath.c_str());
+    if (!dir) return;
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != nullptr) {
+        std::string name(entry->d_name);
+        if (name.find(".sav.tmp") != std::string::npos) {
+            std::string fullPath = dirPath + "/" + name;
+            remove(fullPath.c_str());
+            LOGW("[Oarfish Save] Cleaned orphaned temp save file: %s", fullPath.c_str());
+        }
+    }
+    closedir(dir);
+}
+
+static bool writeBytesAtomically(const std::string& targetPath, const uint8_t* data, size_t size) {
+    if (targetPath.empty() || data == nullptr || size == 0) {
+        sLastSaveError = "Refusing to write empty or invalid battery save buffer.";
+        return false;
+    }
+
+    std::string parent = getParentDir(targetPath);
+    if (!parent.empty()) {
+        ensureDirRecursive(parent);
+    }
+
+    std::string tempPath = targetPath + ".tmp";
+    int fd = open(tempPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        sLastSaveError = std::string("Failed to open temp save file: ") + strerror(errno);
+        return false;
+    }
+
+    size_t writtenTotal = 0;
+    while (writtenTotal < size) {
+        ssize_t n = write(fd, data + writtenTotal, size - writtenTotal);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            sLastSaveError = std::string("Write error during battery save: ") + strerror(errno);
+            close(fd);
+            remove(tempPath.c_str());
+            return false;
+        }
+        writtenTotal += (size_t)n;
+    }
+
+    if (fsync(fd) != 0) {
+        sLastSaveError = std::string("fsync error during battery save: ") + strerror(errno);
+        close(fd);
+        remove(tempPath.c_str());
+        return false;
+    }
+    close(fd);
+
+    if (rename(tempPath.c_str(), targetPath.c_str()) != 0) {
+        sLastSaveError = std::string("Atomic rename error during battery save: ") + strerror(errno);
+        remove(tempPath.c_str());
+        return false;
+    }
+
+    sLastSaveError.clear();
+    return true;
+}
+
+static void stripOptionalDesmumeFooter(std::vector<uint8_t>& buf) {
+    // Strip 32-byte legacy footer: "|-DESMUME SAVE-|"
+    if (buf.size() >= 32) {
+        static const char magic32[] = "|-DESMUME SAVE-|";
+        if (buf.size() == 524320 ||
+            (buf.size() >= 32 && memcmp(buf.data() + buf.size() - 16, magic32, 16) == 0)) {
+            buf.resize(buf.size() - 32);
+            return;
+        }
+    }
+    // Strip standard 512-byte DeSmuME .dsv footer: "|<--Fit concentric circles here to make this headline simpler-->|"
+    static const char magic512[] = "|<--Fit concentric circles here to make this headline simpler-->|";
+    if (buf.size() > 512) {
+        size_t start = buf.size() - 512;
+        for (size_t off = start; off + 64 <= buf.size(); ++off) {
+            if (memcmp(buf.data() + off, magic512, 64) == 0) {
+                buf.resize(start);
+                return;
+            }
+        }
+    }
+}
+
+static bool clearPendingJniException(JNIEnv* env, const char* context) {
+    if (env != nullptr && env->ExceptionCheck()) {
+        LOGE("[Oarfish Save] JNI exception in %s", context);
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return true;
+    }
+    return false;
+}
+
+static bool callKotlinReadSafSave(const std::string& savRef, std::vector<uint8_t>& outBytes) {
+    JniEnvScope scope;
+    if (!scope.env || !sBridgeClassGlobalRef) {
+        sLastSaveError = "JNI SAF bridge unavailable for read.";
+        return false;
+    }
+    jmethodID mid = scope.env->GetStaticMethodID(
+        sBridgeClassGlobalRef, "readSafSaveBytesFromNative", "(Ljava/lang/String;)[B");
+    if (clearPendingJniException(scope.env, "GetStaticMethodID(readSafSaveBytesFromNative)") || !mid) {
+        sLastSaveError = "Missing readSafSaveBytesFromNative JNI method.";
+        return false;
+    }
+    jstring jRef = scope.env->NewStringUTF(savRef.c_str());
+    if (clearPendingJniException(scope.env, "NewStringUTF(readSafSaveBytesFromNative)") || jRef == nullptr) {
+        sLastSaveError = "Failed allocating JNI string for SAF save read.";
+        return false;
+    }
+    jbyteArray arr = (jbyteArray)scope.env->CallStaticObjectMethod(sBridgeClassGlobalRef, mid, jRef);
+    scope.env->DeleteLocalRef(jRef);
+    if (clearPendingJniException(scope.env, "CallStaticObjectMethod(readSafSaveBytesFromNative)")) {
+        sLastSaveError = "Kotlin SAF save read threw an exception.";
+        return false;
+    }
+    if (arr == nullptr) {
+        return false;
+    }
+    jsize len = scope.env->GetArrayLength(arr);
+    if (len <= 0) {
+        scope.env->DeleteLocalRef(arr);
+        return false;
+    }
+    outBytes.resize((size_t)len);
+    scope.env->GetByteArrayRegion(arr, 0, len, reinterpret_cast<jbyte*>(outBytes.data()));
+    scope.env->DeleteLocalRef(arr);
+    if (clearPendingJniException(scope.env, "GetByteArrayRegion(readSafSaveBytesFromNative)")) {
+        outBytes.clear();
+        sLastSaveError = "Failed copying SAF save bytes across JNI.";
+        return false;
+    }
+    return true;
+}
+
+static bool callKotlinWriteSafSave(const std::string& savRef, const uint8_t* data, size_t size) {
+    if (data == nullptr || size == 0) {
+        sLastSaveError = "Refusing to write empty battery save to SAF folder.";
+        return false;
+    }
+    JniEnvScope scope;
+    if (!scope.env || !sBridgeClassGlobalRef) {
+        sLastSaveError = "JNI SAF bridge unavailable for write.";
+        return false;
+    }
+    jmethodID mid = scope.env->GetStaticMethodID(
+        sBridgeClassGlobalRef, "writeSafSaveBytesFromNative", "(Ljava/lang/String;[B)Z");
+    if (clearPendingJniException(scope.env, "GetStaticMethodID(writeSafSaveBytesFromNative)") || !mid) {
+        sLastSaveError = "Missing writeSafSaveBytesFromNative JNI method.";
+        return false;
+    }
+    jstring jRef = scope.env->NewStringUTF(savRef.c_str());
+    jbyteArray arr = scope.env->NewByteArray((jsize)size);
+    if (clearPendingJniException(scope.env, "NewStringUTF/NewByteArray(writeSafSave)") || jRef == nullptr || arr == nullptr) {
+        if (jRef) scope.env->DeleteLocalRef(jRef);
+        if (arr) scope.env->DeleteLocalRef(arr);
+        sLastSaveError = "Failed allocating JNI buffers for SAF save write.";
+        return false;
+    }
+    scope.env->SetByteArrayRegion(arr, 0, (jsize)size, reinterpret_cast<const jbyte*>(data));
+    jboolean ok = scope.env->CallStaticBooleanMethod(sBridgeClassGlobalRef, mid, jRef, arr);
+    scope.env->DeleteLocalRef(jRef);
+    scope.env->DeleteLocalRef(arr);
+    if (clearPendingJniException(scope.env, "CallStaticBooleanMethod(writeSafSaveBytesFromNative)")) {
+        sLastSaveError = "Kotlin SAF save write threw an exception.";
+        return false;
+    }
+
+    if (ok == JNI_TRUE) {
+        sLastSaveError.clear();
+        return true;
+    }
+
+    jmethodID errMid = scope.env->GetStaticMethodID(
+        sBridgeClassGlobalRef, "getLastSafErrorFromNative", "()Ljava/lang/String;");
+    if (!clearPendingJniException(scope.env, "GetStaticMethodID(getLastSafErrorFromNative)") && errMid) {
+        jstring jErr = (jstring)scope.env->CallStaticObjectMethod(sBridgeClassGlobalRef, errMid);
+        if (!clearPendingJniException(scope.env, "CallStaticObjectMethod(getLastSafErrorFromNative)") && jErr) {
+            const char* chars = scope.env->GetStringUTFChars(jErr, nullptr);
+            sLastSaveError = chars ? chars : "Failed writing save file to SAF folder.";
+            if (chars) scope.env->ReleaseStringUTFChars(jErr, chars);
+            scope.env->DeleteLocalRef(jErr);
+            return false;
+        }
+    }
+    sLastSaveError = "Failed writing save file to ROM folder.";
+    return false;
+}
+
+static bool writeSaveDestination(const std::string& targetPath, const uint8_t* data, size_t size) {
+    if (isSafSaveRef(targetPath)) {
+        return callKotlinWriteSafSave(targetPath, data, size);
+    }
+    return writeBytesAtomically(targetPath, data, size);
+}
+
+static bool flushActiveBatterySaveLocked(const std::string& targetPath, bool onlyIfChanged) {
+    if (sCoreHandle == nullptr || targetPath.empty()) return false;
+    const bool isSafTarget = isSafSaveRef(targetPath);
+
+    if (sActivePlatform == 1) {
+        std::string melonSav = getMelonSavePath(sActiveRomPath);
+        if (melonSav.empty()) return false;
+
+        struct stat st;
+        if (stat(melonSav.c_str(), &st) != 0 || st.st_size <= 0) {
+            // Do NOT overwrite existing valid save with missing/empty core save
+            return true;
+        }
+
+        long long mtimeNs = (long long)st.st_mtim.tv_sec * 1000000000LL + (long long)st.st_mtim.tv_nsec;
+        if (onlyIfChanged && mtimeNs == sLastMelonSavMtimeNs && st.st_size == sLastMelonSavSize) {
+            if (isSafTarget || fileExistsNonEmpty(targetPath)) {
+                return true;
+            }
+        }
+
+        std::ifstream in(melonSav, std::ios::binary | std::ios::ate);
+        if (!in.is_open()) {
+            sLastSaveError = "Could not read flushed NDS save buffer.";
+            return false;
+        }
+        std::streamsize len = in.tellg();
+        if (len <= 0) return true;
+        in.seekg(0, std::ios::beg);
+        std::vector<uint8_t> buf((size_t)len);
+        if (!in.read(reinterpret_cast<char*>(buf.data()), len)) {
+            sLastSaveError = "Incomplete read of flushed NDS save.";
+            return false;
+        }
+        in.close();
+
+        if (writeSaveDestination(targetPath, buf.data(), buf.size())) {
+            sLastMelonSavMtimeNs = mtimeNs;
+            sLastMelonSavSize = st.st_size;
+            LOGI("[Oarfish Save] Synced NDS battery save (%zu bytes) -> %s",
+                 buf.size(), targetPath.c_str());
+            return true;
+        }
+        return false;
+    }
+
+    // GBA (mGBA)
+    if (sCoreGetMemoryData && sCoreGetMemorySize) {
+        void* sram = sCoreGetMemoryData(RETRO_MEMORY_SAVE_RAM);
+        size_t size = sCoreGetMemorySize(RETRO_MEMORY_SAVE_RAM);
+        if (sram == nullptr || size == 0) {
+            if (!isSafTarget && fileExistsNonEmpty(targetPath)) return true;
+            sLastSaveError = "GBA core SRAM pointer unavailable.";
+            return false;
+        }
+
+        const uint8_t* bytes = static_cast<const uint8_t*>(sram);
+        if (isBufferUniform(bytes, size)) {
+            // Preserve valid existing save; do not overwrite with uninitialized 0x00/0xFF SRAM
+            return true;
+        }
+
+        uint64_t hash = computeFnv1a64(bytes, size);
+        if (onlyIfChanged && sHasSyncedSramHash && hash == sLastSyncedSramHash) {
+            if (isSafTarget || fileExistsNonEmpty(targetPath)) {
+                return true;
+            }
+        }
+
+        if (writeSaveDestination(targetPath, bytes, size)) {
+            sLastSyncedSramHash = hash;
+            sHasSyncedSramHash = true;
+            LOGI("[Oarfish Save] Synced GBA battery save (%zu bytes) -> %s", size, targetPath.c_str());
+            return true;
+        }
+        return false;
+    }
+
+    sLastSaveError = "Core memory symbols unavailable.";
+    return false;
 }
 
 // -----------------------------------------------------------------------------
@@ -500,8 +909,8 @@ static bool ensureCleanFirmwareBinary(const std::string& biosDir) {
 
     // 3. User Settings Blocks (USER0 at 0x1FE00, USER1 at 0x1FF00)
     const uint32_t userOffsets[2] = {0x1FE00, 0x1FF00};
-    const char16_t nickname[] = u"PokeVault"; // UTF-16LE
-    const size_t nameCharCount = sizeof(nickname) / sizeof(char16_t) - 1; // 9 chars
+    const char16_t nickname[] = u"Oarfish"; // UTF-16LE
+    const size_t nameCharCount = sizeof(nickname) / sizeof(char16_t) - 1; // 7 chars
 
     for (int u = 0; u < 2; ++u) {
         uint32_t base = userOffsets[u];
@@ -647,7 +1056,8 @@ static bool cb_environment(unsigned cmd, void *data) {
         }
         case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY: {
             if (data != nullptr) {
-                *(const char **)data = sSystemDir.c_str();
+                const std::string& saveDir = !sSaveDir.empty() ? sSaveDir : sSystemDir;
+                *(const char **)data = saveDir.c_str();
                 return true;
             }
             return false;
@@ -669,8 +1079,7 @@ static bool cb_environment(unsigned cmd, void *data) {
         }
         case RETRO_ENVIRONMENT_GET_USERNAME: {
             if (data != nullptr) {
-                *(const char **)data = "PokeVault";
-                LOGI("[cb_environment] RETRO_ENVIRONMENT_GET_USERNAME -> PokeVault");
+                *(const char **)data = "Oarfish";
                 return true;
             }
             return false;
@@ -856,15 +1265,29 @@ static void presentFrameToWindows() {
 // Background thread running retro_run() continuously at ~60 FPS
 static void emulationLoop() {
     LOGI("Emulation thread started (Platform=%d)", sActivePlatform);
+    auto lastDirtySync = std::chrono::steady_clock::now();
 
     while (sEmulationRunning.load()) {
         auto frameStart = std::chrono::steady_clock::now();
 
-        if (!sEmulationPaused.load()) {
+        if (sEmulationPaused.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+
+        {
             std::lock_guard<std::mutex> lock(sCoreMutex);
             if (sCoreRun != nullptr && sGameLoaded) {
                 sCoreRun();
                 presentFrameToWindows();
+
+                // Zero-stutter dirty SRAM sync every 3s so force-stop loses <= 3s of saves
+                auto now = std::chrono::steady_clock::now();
+                auto sinceSyncMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastDirtySync).count();
+                if (sinceSyncMs >= 3000 && !sActiveSlotSavPath.empty()) {
+                    flushActiveBatterySaveLocked(sActiveSlotSavPath, true);
+                    lastDirtySync = now;
+                }
             }
         }
 
@@ -899,8 +1322,18 @@ static void unloadCurrentCore() {
 
     std::lock_guard<std::mutex> lock(sCoreMutex);
     if (sCoreHandle != nullptr) {
-        if (sGameLoaded && sCoreUnloadGame) {
-            sCoreUnloadGame();
+        if (sGameLoaded) {
+            // 1. Capture battery save before unload
+            if (!sActiveSlotSavPath.empty()) {
+                flushActiveBatterySaveLocked(sActiveSlotSavPath, false);
+            }
+            if (sCoreUnloadGame) {
+                sCoreUnloadGame();
+            }
+            // 2. Capture any final SRAM written by core during retro_unload_game (e.g. melonDS)
+            if (sActivePlatform == 1 && !sActiveSlotSavPath.empty()) {
+                flushActiveBatterySaveLocked(sActiveSlotSavPath, false);
+            }
             sGameLoaded = false;
         }
         if (sCoreDeinit) {
@@ -911,6 +1344,7 @@ static void unloadCurrentCore() {
     }
     sCoreInit = nullptr;
     sCoreDeinit = nullptr;
+    sCoreGetSystemInfo = nullptr;
     sCoreSetEnvironment = nullptr;
     sCoreSetVideoRefresh = nullptr;
     sCoreSetAudioSample = nullptr;
@@ -925,14 +1359,240 @@ static void unloadCurrentCore() {
     sCoreSerializeSize = nullptr;
     sCoreSerialize = nullptr;
     sCoreUnserialize = nullptr;
-    sRomBuffer.clear();
+
+    // Clean up any core scratch saves (NDS .sav / GBA .srm) inside ephemeral sSaveDir
+    if (!sSaveDir.empty()) {
+        DIR* dir = opendir(sSaveDir.c_str());
+        if (dir) {
+            struct dirent* entry;
+            while ((entry = readdir(dir)) != nullptr) {
+                std::string name(entry->d_name);
+                if (name == "." || name == "..") continue;
+                if (name.rfind(".sav") != std::string::npos ||
+                    name.rfind(".srm") != std::string::npos) {
+                    std::string full = sSaveDir + "/" + name;
+                    remove(full.c_str());
+                }
+            }
+            closedir(dir);
+        }
+    }
+
+    // Force-free native vector heap capacities to prevent memory retention after exit
+    std::vector<uint8_t>().swap(sRomBuffer);
+    std::vector<uint8_t>().swap(sRgbaBuffer);
+    sCurrentWidth = 0;
+    sCurrentHeight = 0;
+    sActiveRomPath.clear();
+    sActiveSlotSavPath.clear();
+    sSaveDir.clear();
+    sHasSyncedSramHash = false;
+    sLastSyncedSramHash = 0;
+    sLastMelonSavMtimeNs = 0;
+    sLastMelonSavSize = 0;
+}
+
+static bool readSaveSourceBytes(const std::string& sourcePath, std::vector<uint8_t>& outBytes) {
+    if (sourcePath.empty()) return false;
+    if (isSafSaveRef(sourcePath)) {
+        if (!callKotlinReadSafSave(sourcePath, outBytes)) {
+            return false;
+        }
+    } else {
+        std::ifstream in(sourcePath, std::ios::binary | std::ios::ate);
+        if (!in.is_open()) return false;
+        std::streamsize fileLen = in.tellg();
+        if (fileLen <= 0) return false;
+        in.seekg(0, std::ios::beg);
+        outBytes.resize((size_t)fileLen);
+        if (!in.read(reinterpret_cast<char*>(outBytes.data()), fileLen)) {
+            outBytes.clear();
+            return false;
+        }
+    }
+    if (sActivePlatform == 1 && !outBytes.empty()) {
+        stripOptionalDesmumeFooter(outBytes);
+    }
+    return !outBytes.empty();
+}
+
+static jboolean loadRomInternal(
+    const std::string& romPathOrVirtual,
+    int romFd,
+    const std::string& savPathStr) {
+
+    if (sCoreHandle == nullptr || !sCoreLoadGame) {
+        if (romFd >= 0) close(romFd);
+        return JNI_FALSE;
+    }
+
+    sActiveRomPath = romPathOrVirtual;
+    sActiveSlotSavPath = savPathStr;
+    sHasSyncedSramHash = false;
+    sLastSyncedSramHash = 0;
+    sLastMelonSavMtimeNs = 0;
+    sLastMelonSavSize = 0;
+    sLastSaveError.clear();
+
+    // Keep sSaveDir consistent with nativeInit's GET_SAVE_DIRECTORY (already cached by retro_init).
+    // Clean any stale temp/core scratch files left inside sSaveDir from an interrupted run.
+    if (sSaveDir.empty() && !savPathStr.empty()) {
+        sSaveDir = deriveIsolatedSaveDir(savPathStr, sEphemeralCoreSaveRoot);
+    }
+    if (!isSafSaveRef(savPathStr) && !savPathStr.empty()) {
+        cleanupInterruptedTemps(getParentDir(savPathStr));
+    }
+    if (!sSaveDir.empty()) {
+        cleanupInterruptedTemps(sSaveDir);
+        DIR* scratch = opendir(sSaveDir.c_str());
+        if (scratch) {
+            struct dirent* entry;
+            while ((entry = readdir(scratch)) != nullptr) {
+                std::string fname(entry->d_name);
+                if (fname == "." || fname == "..") continue;
+                if (fname.size() >= 4 &&
+                    (fname.compare(fname.size() - 4, 4, ".sav") == 0 ||
+                     fname.compare(fname.size() - 4, 4, ".srm") == 0)) {
+                    std::string stale = sSaveDir + "/" + fname;
+                    remove(stale.c_str());
+                }
+            }
+            closedir(scratch);
+        }
+    }
+
+    bool needFullPath = false;
+    if (sCoreGetSystemInfo) {
+        struct retro_system_info sysInfo = {};
+        sCoreGetSystemInfo(&sysInfo);
+        needFullPath = sysInfo.need_fullpath;
+    }
+
+    size_t romSize = 0;
+    if (romFd >= 0) {
+        struct stat st;
+        if (fstat(romFd, &st) != 0 || st.st_size <= 0) {
+            LOGE("Invalid ROM file descriptor size.");
+            close(romFd);
+            return JNI_FALSE;
+        }
+        romSize = (size_t)st.st_size;
+        sRomBuffer.resize(romSize);
+        size_t totalRead = 0;
+        while (totalRead < romSize) {
+            ssize_t r = read(romFd, sRomBuffer.data() + totalRead, romSize - totalRead);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                LOGE("Failed reading ROM from descriptor: %s", strerror(errno));
+                std::vector<uint8_t>().swap(sRomBuffer);
+                close(romFd);
+                return JNI_FALSE;
+            }
+            if (r == 0) break;
+            totalRead += (size_t)r;
+        }
+        close(romFd);
+        romFd = -1;
+        if (totalRead != romSize) {
+            LOGE("Incomplete ROM read from descriptor (%zu != %zu)", totalRead, romSize);
+            std::vector<uint8_t>().swap(sRomBuffer);
+            return JNI_FALSE;
+        }
+        needFullPath = false;
+    } else if (!needFullPath) {
+        std::ifstream file(romPathOrVirtual, std::ios::binary | std::ios::ate);
+        if (!file.is_open()) {
+            LOGE("Could not open ROM file at: %s", romPathOrVirtual.c_str());
+            return JNI_FALSE;
+        }
+        romSize = (size_t)file.tellg();
+        file.seekg(0, std::ios::beg);
+        sRomBuffer.resize(romSize);
+        if (!file.read(reinterpret_cast<char*>(sRomBuffer.data()), romSize)) {
+            LOGE("Failed to read ROM bytes from: %s", romPathOrVirtual.c_str());
+            std::vector<uint8_t>().swap(sRomBuffer);
+            return JNI_FALSE;
+        }
+    }
+
+    // For melonDS (Nintendo DS): stage active instance save into isolated scratch dir BEFORE retro_load_game
+    if (sActivePlatform == 1) {
+        std::string melonSav = getMelonSavePath(romPathOrVirtual);
+        if (!melonSav.empty()) {
+            std::vector<uint8_t> stagedSave;
+            if (readSaveSourceBytes(savPathStr, stagedSave)) {
+                if (writeBytesAtomically(melonSav, stagedSave.data(), stagedSave.size())) {
+                    struct stat st;
+                    if (stat(melonSav.c_str(), &st) == 0) {
+                        sLastMelonSavMtimeNs = (long long)st.st_mtim.tv_sec * 1000000000LL + (long long)st.st_mtim.tv_nsec;
+                        sLastMelonSavSize = st.st_size;
+                    }
+                    LOGI("[Oarfish Save] Staged NDS save (%zu bytes) -> %s", stagedSave.size(), melonSav.c_str());
+                } else {
+                    LOGE("[Oarfish Save] Failed staging NDS save -> %s: %s", melonSav.c_str(), sLastSaveError.c_str());
+                }
+            } else {
+                remove(melonSav.c_str());
+                LOGI("[Oarfish Save] Fresh NDS instance: ensured clean scratch at %s", melonSav.c_str());
+            }
+        }
+    }
+
+    struct retro_game_info game;
+    game.path = romPathOrVirtual.c_str();
+    game.data = needFullPath ? nullptr : sRomBuffer.data();
+    game.size = romSize;
+    game.meta = nullptr;
+
+    sGameLoaded = sCoreLoadGame(&game);
+    LOGI("retro_load_game result: %d for ROM: %s (%zu bytes, need_fullpath=%d)",
+         sGameLoaded, romPathOrVirtual.c_str(), romSize, needFullPath ? 1 : 0);
+
+    // Release temporary host ROM buffer capacity immediately; core owns its internal memory copy.
+    std::vector<uint8_t>().swap(sRomBuffer);
+
+    if (sActivePlatform == 0) {
+        sCurrentWidth = 240;
+        sCurrentHeight = 160;
+    } else {
+        sCurrentWidth = 256;
+        sCurrentHeight = 384;
+    }
+    sRgbaBuffer.resize(sCurrentWidth * sCurrentHeight * 4, 0);
+
+    // Initialize native audio output pipeline (32,768 Hz stereo 16-bit PCM)
+    if (sGameLoaded) {
+        initAudioEngine(32768);
+    }
+
+    return sGameLoaded ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" {
 
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
+    sJavaVm = vm;
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK && env != nullptr) {
+        jclass local = env->FindClass("com/example/pokemon/EmulatorBridge");
+        if (local != nullptr) {
+            sBridgeClassGlobalRef = reinterpret_cast<jclass>(env->NewGlobalRef(local));
+            env->DeleteLocalRef(local);
+        }
+    }
+    return JNI_VERSION_1_6;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_example_pokemon_EmulatorBridge_nativeInit(
-    JNIEnv* env, jclass clazz, jint platform, jstring nativeLibDir, jstring biosDir, jboolean directBoot) {
+    JNIEnv* env, jclass clazz, jint platform, jstring nativeLibDir, jstring biosDir, jstring saveDir, jboolean directBoot) {
+
+    if (sJavaVm == nullptr) {
+        env->GetJavaVM(&sJavaVm);
+    }
+    if (sBridgeClassGlobalRef == nullptr && clazz != nullptr) {
+        sBridgeClassGlobalRef = reinterpret_cast<jclass>(env->NewGlobalRef(clazz));
+    }
 
     unloadCurrentCore();
 
@@ -946,6 +1606,14 @@ Java_com_example_pokemon_EmulatorBridge_nativeInit(
     const char* biosDirChars = env->GetStringUTFChars(biosDir, nullptr);
     sSystemDir = biosDirChars ? biosDirChars : "";
     env->ReleaseStringUTFChars(biosDir, biosDirChars);
+
+    const char* saveDirChars = saveDir ? env->GetStringUTFChars(saveDir, nullptr) : nullptr;
+    sSaveDir = (saveDirChars && strlen(saveDirChars) > 0) ? saveDirChars : sSystemDir;
+    if (saveDirChars) env->ReleaseStringUTFChars(saveDir, saveDirChars);
+    sEphemeralCoreSaveRoot = sSaveDir;
+    if (!sSaveDir.empty()) {
+        ensureDirRecursive(sSaveDir);
+    }
 
     // For melonDS (Nintendo DS): ensure valid clean DS Lite firmware exists in bios directory
     // with valid Wi-Fi calibration table and CRCs before core initialization
@@ -976,6 +1644,7 @@ Java_com_example_pokemon_EmulatorBridge_nativeInit(
 
     sCoreInit = (retro_init_t)dlsym(sCoreHandle, "retro_init");
     sCoreDeinit = (retro_deinit_t)dlsym(sCoreHandle, "retro_deinit");
+    sCoreGetSystemInfo = (retro_get_system_info_t)dlsym(sCoreHandle, "retro_get_system_info");
     sCoreSetEnvironment = (retro_set_environment_t)dlsym(sCoreHandle, "retro_set_environment");
     sCoreSetVideoRefresh = (retro_set_video_refresh_t)dlsym(sCoreHandle, "retro_set_video_refresh");
     sCoreSetAudioSample = (retro_set_audio_sample_t)dlsym(sCoreHandle, "retro_set_audio_sample");
@@ -1013,8 +1682,6 @@ Java_com_example_pokemon_EmulatorBridge_nativeInit(
 JNIEXPORT jboolean JNICALL
 Java_com_example_pokemon_EmulatorBridge_nativeLoadRom(
     JNIEnv* env, jclass clazz, jstring romPath, jstring savPath) {
-    if (sCoreHandle == nullptr || !sCoreLoadGame) return JNI_FALSE;
-
     const char* pathStr = env->GetStringUTFChars(romPath, nullptr);
     std::string path(pathStr ? pathStr : "");
     env->ReleaseStringUTFChars(romPath, pathStr);
@@ -1023,69 +1690,21 @@ Java_com_example_pokemon_EmulatorBridge_nativeLoadRom(
     std::string savPathStr(savStr ? savStr : "");
     if (savStr) env->ReleaseStringUTFChars(savPath, savStr);
 
-    sActiveRomPath = path;
-    sActiveSlotSavPath = savPathStr;
+    return loadRomInternal(path, -1, savPathStr);
+}
 
-    // Open and read ROM into memory
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) {
-        LOGE("Could not open ROM file at: %s", path.c_str());
-        return JNI_FALSE;
-    }
+JNIEXPORT jboolean JNICALL
+Java_com_example_pokemon_EmulatorBridge_nativeLoadRomFromFd(
+    JNIEnv* env, jclass clazz, jint fd, jstring romVirtualPath, jstring savPath) {
+    const char* pathStr = romVirtualPath ? env->GetStringUTFChars(romVirtualPath, nullptr) : nullptr;
+    std::string virtualPath(pathStr ? pathStr : "game.rom");
+    if (pathStr) env->ReleaseStringUTFChars(romVirtualPath, pathStr);
 
-    size_t size = file.tellg();
-    file.seekg(0, std::ios::beg);
-    sRomBuffer.resize(size);
-    file.read((char*)sRomBuffer.data(), size);
+    const char* savStr = savPath ? env->GetStringUTFChars(savPath, nullptr) : nullptr;
+    std::string savPathStr(savStr ? savStr : "");
+    if (savStr) env->ReleaseStringUTFChars(savPath, savStr);
 
-    // For melonDS (Nintendo DS):
-    // melonDS manages save data via save_path = retro_saves_directory + "/" + game_name + ".sav"
-    // Restore the active slot's battery save to melonDS's expected save path BEFORE retro_load_game runs
-    if (sActivePlatform == 1) {
-        std::string melonSav = getMelonSavePath(path);
-        if (!melonSav.empty()) {
-            std::ifstream slotIn(savPathStr, std::ios::binary | std::ios::ate);
-            if (slotIn.is_open() && slotIn.tellg() > 0) {
-                size_t slotSize = slotIn.tellg();
-                slotIn.close();
-                if (copyFileContents(savPathStr, melonSav)) {
-                    LOGI("[PokéVault Save] RESTORED imported save (%zu bytes): %s -> %s for melonDS boot",
-                         slotSize, savPathStr.c_str(), melonSav.c_str());
-                } else {
-                    LOGE("[PokéVault Save] Failed to copy %s -> %s", savPathStr.c_str(), melonSav.c_str());
-                }
-            } else {
-                // Fresh slot / no save yet: remove any leftover stale save from previous game/slot
-                remove(melonSav.c_str());
-                LOGI("[PokéVault Save] Fresh slot playthrough: cleared previous %s", melonSav.c_str());
-            }
-        }
-    }
-
-    struct retro_game_info game;
-    game.path = path.c_str();
-    game.data = sRomBuffer.data();
-    game.size = size;
-    game.meta = nullptr;
-
-    sGameLoaded = sCoreLoadGame(&game);
-    LOGI("retro_load_game result: %d for ROM: %s (%zu bytes)", sGameLoaded, path.c_str(), size);
-
-    if (sActivePlatform == 0) {
-        sCurrentWidth = 240;
-        sCurrentHeight = 160;
-    } else {
-        sCurrentWidth = 256;
-        sCurrentHeight = 384;
-    }
-    sRgbaBuffer.resize(sCurrentWidth * sCurrentHeight * 4, 0);
-
-    // Initialize native audio output pipeline (32,768 Hz stereo 16-bit PCM)
-    if (sGameLoaded) {
-        initAudioEngine(32768);
-    }
-
-    return sGameLoaded ? JNI_TRUE : JNI_FALSE;
+    return loadRomInternal(virtualPath, (int)fd, savPathStr);
 }
 
 JNIEXPORT void JNICALL
@@ -1344,57 +1963,41 @@ Java_com_example_pokemon_EmulatorBridge_nativeSetFastForward(JNIEnv* env, jclass
 JNIEXPORT jboolean JNICALL
 Java_com_example_pokemon_EmulatorBridge_nativeSaveBattery(JNIEnv* env, jclass clazz, jstring savPath) {
     std::lock_guard<std::mutex> lock(sCoreMutex);
-    if (sCoreHandle == nullptr) return JNI_FALSE;
+    if (sCoreHandle == nullptr) {
+        sLastSaveError = "Emulator core handle is null.";
+        return JNI_FALSE;
+    }
 
     const char* pathStr = env->GetStringUTFChars(savPath, nullptr);
     std::string targetPath(pathStr ? pathStr : "");
     env->ReleaseStringUTFChars(savPath, pathStr);
 
-    if (targetPath.empty()) return JNI_FALSE;
+    if (targetPath.empty()) {
+        sLastSaveError = "Target save path is empty.";
+        return JNI_FALSE;
+    }
 
-    // For melonDS (Nintendo DS):
-    // melonDS writes dirty SRAM to save_path = sSystemDir + "/" + game_name + ".sav"
-    // Copy the genuine melonDS save from disk to the target slot save file
-    if (sActivePlatform == 1) {
-        std::string melonSav = getMelonSavePath(sActiveRomPath);
-        if (!melonSav.empty()) {
-            std::ifstream melonIn(melonSav, std::ios::binary | std::ios::ate);
-            if (melonIn.is_open() && melonIn.tellg() > 0) {
-                size_t savSize = melonIn.tellg();
-                melonIn.close();
-                if (copyFileContents(melonSav, targetPath)) {
-                    LOGI("[PokéVault Save] FLUSHED melonDS battery save (%zu bytes): %s -> %s",
-                         savSize, melonSav.c_str(), targetPath.c_str());
-                    return JNI_TRUE;
-                } else {
-                    LOGE("[PokéVault Save] Failed to copy melonDS save %s -> %s",
-                         melonSav.c_str(), targetPath.c_str());
-                    return JNI_FALSE;
-                }
-            } else {
-                LOGW("[PokéVault Save] melonDS save %s does not exist or has 0 bytes yet.", melonSav.c_str());
-                return JNI_TRUE;
-            }
-        }
+    return flushActiveBatterySaveLocked(targetPath, false) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_example_pokemon_EmulatorBridge_nativeFlushActiveSave(JNIEnv* env, jclass clazz) {
+    std::lock_guard<std::mutex> lock(sCoreMutex);
+    if (sCoreHandle == nullptr || !sGameLoaded || sActiveSlotSavPath.empty()) {
         return JNI_TRUE;
     }
+    return flushActiveBatterySaveLocked(sActiveSlotSavPath, false) ? JNI_TRUE : JNI_FALSE;
+}
 
-    // For mGBA (GBA):
-    if (sCoreGetMemoryData && sCoreGetMemorySize) {
-        void* sram = sCoreGetMemoryData(RETRO_MEMORY_SAVE_RAM);
-        size_t size = sCoreGetMemorySize(RETRO_MEMORY_SAVE_RAM);
-        if (sram != nullptr && size > 0) {
-            std::ofstream out(targetPath, std::ios::binary | std::ios::trunc);
-            if (out.is_open()) {
-                out.write((const char*)sram, size);
-                out.flush();
-                LOGI("[PokéVault Save] Wrote %zu bytes of GBA battery save to %s", size, targetPath.c_str());
-                return JNI_TRUE;
-            }
-        }
-    }
+JNIEXPORT jstring JNICALL
+Java_com_example_pokemon_EmulatorBridge_nativeGetLastSaveError(JNIEnv* env, jclass clazz) {
+    std::lock_guard<std::mutex> lock(sCoreMutex);
+    return env->NewStringUTF(sLastSaveError.c_str());
+}
 
-    return JNI_FALSE;
+JNIEXPORT void JNICALL
+Java_com_example_pokemon_EmulatorBridge_nativeSetGameMode(JNIEnv* env, jclass clazz, jint gameMode) {
+    sGameMode.store((int)gameMode);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1406,15 +2009,39 @@ Java_com_example_pokemon_EmulatorBridge_nativeLoadBattery(JNIEnv* env, jclass cl
     std::string sourcePath(pathStr ? pathStr : "");
     env->ReleaseStringUTFChars(savPath, pathStr);
 
-    if (sourcePath.empty()) return JNI_FALSE;
+    if (sourcePath.empty()) {
+        sLastSaveError = "nativeLoadBattery called with empty sourcePath.";
+        return JNI_FALSE;
+    }
+
+    std::vector<uint8_t> loadedBytes;
+    if (!readSaveSourceBytes(sourcePath, loadedBytes)) {
+        if (sLastSaveError.empty()) {
+            sLastSaveError = "Could not read battery save bytes from: " + sourcePath;
+        }
+        LOGE("[Oarfish Save] nativeLoadBattery failed to read %s: %s",
+             sourcePath.c_str(), sLastSaveError.c_str());
+        return JNI_FALSE;
+    }
 
     // For melonDS (Nintendo DS):
     if (sActivePlatform == 1) {
         std::string melonSav = getMelonSavePath(sActiveRomPath);
-        if (!melonSav.empty() && copyFileContents(sourcePath, melonSav)) {
-            LOGI("[PokéVault Save] nativeLoadBattery: synced %s -> %s", sourcePath.c_str(), melonSav.c_str());
+        if (!melonSav.empty() && writeBytesAtomically(melonSav, loadedBytes.data(), loadedBytes.size())) {
+            struct stat st;
+            if (stat(melonSav.c_str(), &st) == 0) {
+                sLastMelonSavMtimeNs = (long long)st.st_mtim.tv_sec * 1000000000LL + (long long)st.st_mtim.tv_nsec;
+                sLastMelonSavSize = st.st_size;
+            }
+            sLastSaveError.clear();
+            LOGI("[Oarfish Save] nativeLoadBattery (NDS): staged %zu bytes -> %s (from %s)",
+                 loadedBytes.size(), melonSav.c_str(), sourcePath.c_str());
             return JNI_TRUE;
         }
+        if (sLastSaveError.empty()) {
+            sLastSaveError = "Failed staging NDS battery save into core scratch directory.";
+        }
+        LOGE("[Oarfish Save] nativeLoadBattery (NDS) failed: %s", sLastSaveError.c_str());
         return JNI_FALSE;
     }
 
@@ -1422,16 +2049,24 @@ Java_com_example_pokemon_EmulatorBridge_nativeLoadBattery(JNIEnv* env, jclass cl
     if (sCoreGetMemoryData && sCoreGetMemorySize) {
         void* sram = sCoreGetMemoryData(RETRO_MEMORY_SAVE_RAM);
         size_t size = sCoreGetMemorySize(RETRO_MEMORY_SAVE_RAM);
+        LOGI("[Oarfish Save] nativeLoadBattery (GBA): src=%s srcBytes=%zu coreSramPtr=%p coreSramSize=%zu",
+             sourcePath.c_str(), loadedBytes.size(), sram, size);
         if (sram != nullptr && size > 0) {
-            std::ifstream in(sourcePath, std::ios::binary);
-            if (in.is_open()) {
-                in.read((char*)sram, size);
-                LOGI("[PokéVault Save] Loaded battery save from %s into mGBA core memory (%zu bytes)", sourcePath.c_str(), size);
-                return JNI_TRUE;
-            }
+            size_t toCopy = (loadedBytes.size() < size) ? loadedBytes.size() : size;
+            memcpy(sram, loadedBytes.data(), toCopy);
+            sLastSyncedSramHash = computeFnv1a64(static_cast<const uint8_t*>(sram), size);
+            sHasSyncedSramHash = true;
+            sLastSaveError.clear();
+            LOGI("[Oarfish Save] Loaded GBA battery save (%zu bytes applied into %zu byte core SRAM)",
+                 toCopy, size);
+            return JNI_TRUE;
         }
+        sLastSaveError = "GBA core SRAM buffer unavailable (size=" + std::to_string(size) + ").";
+        LOGE("[Oarfish Save] nativeLoadBattery (GBA) failed: %s", sLastSaveError.c_str());
+        return JNI_FALSE;
     }
 
+    sLastSaveError = "Libretro memory callbacks unavailable in loaded core.";
     return JNI_FALSE;
 }
 

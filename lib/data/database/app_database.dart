@@ -31,7 +31,7 @@ class AppDatabase {
 
     return await openDatabase(
       dbPath,
-      version: 2,
+      version: AppConstants.databaseVersion,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -41,29 +41,34 @@ class AppDatabase {
   }
 
   Future<void> _onCreate(Database db, int version) async {
-    // 1. Games table
+    // 1. Games table (rom_path unique so identical ROMs in separate folders work independently)
     await db.execute('''
       CREATE TABLE IF NOT EXISTS games (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
         platform TEXT NOT NULL,
         rom_path TEXT NOT NULL,
-        rom_hash TEXT NOT NULL UNIQUE,
+        rom_hash TEXT NOT NULL,
         game_code TEXT,
         artwork_path TEXT,
         file_size INTEGER NOT NULL,
         created_at TEXT NOT NULL,
         last_played_at TEXT,
-        is_in_library INTEGER NOT NULL DEFAULT 1
+        is_in_library INTEGER NOT NULL DEFAULT 1,
+        rom_display_name TEXT,
+        folder_uri TEXT,
+        parent_doc_id TEXT,
+        relative_path TEXT,
+        last_modified_ms INTEGER NOT NULL DEFAULT 0
       )
     ''');
 
-    // 2. Save Slots table (strictly 4 slots per game)
+    // 2. Dynamic Save Instances table (unlimited instances >= 1, stable numbering)
     await db.execute('''
       CREATE TABLE IF NOT EXISTS save_slots (
         id TEXT PRIMARY KEY,
         game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-        slot_number INTEGER NOT NULL CHECK(slot_number >= 1 AND slot_number <= 4),
+        slot_number INTEGER NOT NULL CHECK(slot_number >= 1),
         battery_save_path TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -100,19 +105,90 @@ class AppDatabase {
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
-    // Migration logic
     if (oldVersion < 2) {
       await _onCreate(db, newVersion);
+    }
+    if (oldVersion < 3) {
+      // Rebuild games (drop UNIQUE constraint on rom_hash, add folder metadata columns)
+      // and save_slots (remove CHECK slot_number <= 4 cap) while preserving all existing data.
+      await db.execute('PRAGMA foreign_keys = OFF');
+      await db.transaction((txn) async {
+        await txn.execute('''
+          CREATE TABLE IF NOT EXISTS games_v3 (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            rom_path TEXT NOT NULL,
+            rom_hash TEXT NOT NULL,
+            game_code TEXT,
+            artwork_path TEXT,
+            file_size INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            last_played_at TEXT,
+            is_in_library INTEGER NOT NULL DEFAULT 1,
+            rom_display_name TEXT,
+            folder_uri TEXT,
+            parent_doc_id TEXT,
+            relative_path TEXT,
+            last_modified_ms INTEGER NOT NULL DEFAULT 0
+          )
+        ''');
+        await txn.execute('''
+          INSERT OR IGNORE INTO games_v3 (
+            id, title, platform, rom_path, rom_hash, game_code, artwork_path,
+            file_size, created_at, last_played_at, is_in_library
+          )
+          SELECT id, title, platform, rom_path, rom_hash, game_code, artwork_path,
+                 file_size, created_at, last_played_at, is_in_library
+          FROM games
+        ''');
+        await txn.execute('DROP TABLE games');
+        await txn.execute('ALTER TABLE games_v3 RENAME TO games');
+
+        await txn.execute('''
+          CREATE TABLE IF NOT EXISTS save_slots_v3 (
+            id TEXT PRIMARY KEY,
+            game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+            slot_number INTEGER NOT NULL CHECK(slot_number >= 1),
+            battery_save_path TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            playtime_seconds INTEGER NOT NULL DEFAULT 0,
+            is_occupied INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(game_id, slot_number)
+          )
+        ''');
+        await txn.execute('''
+          INSERT OR IGNORE INTO save_slots_v3 (
+            id, game_id, slot_number, battery_save_path, created_at, updated_at,
+            playtime_seconds, is_occupied
+          )
+          SELECT id, game_id, slot_number, battery_save_path, created_at, updated_at,
+                 playtime_seconds, is_occupied
+          FROM save_slots
+        ''');
+        await txn.execute('DROP TABLE save_slots');
+        await txn.execute('ALTER TABLE save_slots_v3 RENAME TO save_slots');
+      });
+      await db.execute('PRAGMA foreign_keys = ON');
     }
   }
 
   // ==================== GAMES CRUD ====================
 
-  /// Inserts a new game into the database and pre-seeds its 4 save slots
-  Future<int> insertGame(Game game) async {
+  /// Inserts a new game into the database and seeds either discovered instances
+  /// or exactly 1 default initial instance (never fixed 4 empty slots).
+  Future<int> insertGame(
+    Game game, {
+    bool seedInitialInstance = true,
+    List<SaveSlot>? initialInstances,
+  }) async {
     final db = await database;
     final storage = AppStorageManager();
-    await storage.ensureGameDirectories(game.id);
+    final instanceNums = initialInstances != null && initialInstances.isNotEmpty
+        ? initialInstances.map((e) => e.slotNumber)
+        : const [1];
+    await storage.ensureGameDirectories(game.id, instanceNumbers: instanceNums);
 
     return await db.transaction<int>((txn) async {
       final res = await txn.insert(
@@ -121,18 +197,23 @@ class AppDatabase {
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
 
-      // Seed 4 save slots for this game if they don't already exist
-      final nowStr = DateTime.now().toIso8601String();
-      for (int slot = 1; slot <= AppConstants.maxInstances; slot++) {
-        final slotId = '${game.id}_slot_$slot';
-        final savePath = storage.getSaveSlotFile(game.id, slot).path;
-
+      if (initialInstances != null && initialInstances.isNotEmpty) {
+        for (final slot in initialInstances) {
+          await txn.insert(
+            'save_slots',
+            slot.toMap(),
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
+      } else if (seedInitialInstance) {
+        final nowStr = DateTime.now().toIso8601String();
+        final savePath = storage.resolveInstanceSavePath(game, 1);
         await txn.insert(
           'save_slots',
           {
-            'id': slotId,
+            'id': '${game.id}_slot_1',
             'game_id': game.id,
-            'slot_number': slot,
+            'slot_number': 1,
             'battery_save_path': savePath,
             'created_at': nowStr,
             'updated_at': nowStr,
@@ -190,6 +271,19 @@ class AppDatabase {
     return Game.fromMap(maps.first);
   }
 
+  Future<Game?> getGameByRomPath(String romPath) async {
+    final db = await database;
+    final maps = await db.query('games', where: 'rom_path = ?', whereArgs: [romPath], limit: 1);
+    if (maps.isEmpty) return null;
+    return Game.fromMap(maps.first);
+  }
+
+  Future<List<Game>> getGamesInFolder(String folderUri) async {
+    final db = await database;
+    final maps = await db.query('games', where: 'folder_uri = ?', whereArgs: [folderUri]);
+    return maps.map((m) => Game.fromMap(m)).toList();
+  }
+
   Future<int> updateGame(Game game) async {
     final db = await database;
     return await db.update('games', game.toMap(), where: 'id = ?', whereArgs: [game.id]);
@@ -230,6 +324,23 @@ class AppDatabase {
     return maps.map((m) => SaveSlot.fromMap(m)).toList();
   }
 
+  /// Returns occupied slot counts for all games in a single batched query
+  Future<Map<String, int>> getOccupiedSlotCounts() async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      'SELECT game_id, COUNT(*) AS cnt FROM save_slots WHERE is_occupied = 1 GROUP BY game_id',
+    );
+    final counts = <String, int>{};
+    for (final row in rows) {
+      final gameId = row['game_id'] as String?;
+      final count = (row['cnt'] as num?)?.toInt() ?? 0;
+      if (gameId != null) {
+        counts[gameId] = count;
+      }
+    }
+    return counts;
+  }
+
   /// Gets a specific save slot for a game
   Future<SaveSlot?> getSaveSlot(String gameId, int slotNumber) async {
     final db = await database;
@@ -250,6 +361,15 @@ class AppDatabase {
     return SaveSlot.fromMap(maps.first);
   }
 
+  Future<int> insertSaveSlot(SaveSlot slot) async {
+    final db = await database;
+    return await db.insert(
+      'save_slots',
+      slot.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
   Future<int> updateSaveSlot(SaveSlot slot) async {
     final db = await database;
     return await db.update(
@@ -260,11 +380,19 @@ class AppDatabase {
     );
   }
 
+  Future<int> deleteSaveSlotById(String slotId) async {
+    final db = await database;
+    return await db.delete('save_slots', where: 'id = ?', whereArgs: [slotId]);
+  }
+
   /// Resets a specific slot back to empty state without affecting other slots
   Future<int> resetSaveSlot(String gameId, int slotNumber) async {
     final db = await database;
+    final game = await getGameById(gameId);
     final storage = AppStorageManager();
-    final savePath = storage.getSaveSlotFile(gameId, slotNumber).path;
+    final savePath = game != null
+        ? storage.resolveInstanceSavePath(game, slotNumber)
+        : storage.getSaveSlotFile(gameId, slotNumber).path;
     final nowStr = DateTime.now().toIso8601String();
 
     return await db.update(

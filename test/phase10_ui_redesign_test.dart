@@ -112,29 +112,29 @@ void main() {
     );
 
     expect(find.text('Pokémon FireRed Version'), findsOneWidget);
-    expect(find.text('2/4 Saves'), findsOneWidget);
+    expect(find.text('2 Saves'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('2. LibraryScreen renders empty state without overflow on small 320x568 screen', (WidgetTester tester) async {
+  testWidgets('2. LibraryScreen renders folder onboarding empty state without overflow on small 320x568 screen', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(320, 568);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() => tester.view.resetPhysicalSize());
 
     await tester.pumpWidget(createTestHost(const LibraryScreen(), size: const Size(320, 568)));
 
-    await tester.runAsync(() async {
-      await Future.delayed(const Duration(milliseconds: 300));
-    });
-    await tester.pump();
+    for (int i = 0; i < 10; i++) {
+      await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 50)));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
 
     expect(find.text('Oarfish'), findsOneWidget);
-    expect(find.text('Your Library is Empty'), findsOneWidget);
-    expect(find.text('Import ROM'), findsOneWidget);
+    expect(find.text('Select ROM Folder'), findsOneWidget);
+    expect(find.text('Select Folder'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('3. GameDetailsScreen renders header and 4 slots without overflow on 320px screen', (WidgetTester tester) async {
+  testWidgets('3. GameDetailsScreen renders header and dynamic instances without overflow on 320px screen', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(320, 600);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() => tester.view.resetPhysicalSize());
@@ -142,6 +142,18 @@ void main() {
     await tester.runAsync(() async {
       final db = AppDatabase();
       await db.insertGame(testGameNds);
+      for (int i = 2; i <= 4; i++) {
+        await db.insertSaveSlot(
+          SaveSlot(
+            id: '${testGameNds.id}_slot_$i',
+            gameId: testGameNds.id,
+            slotNumber: i,
+            batterySavePath: '${testGameNds.id}_$i.dsv',
+            createdAt: DateTime.now(),
+            updatedAt: DateTime.now(),
+          ),
+        );
+      }
       await Future.delayed(const Duration(milliseconds: 200));
     });
 
@@ -153,11 +165,12 @@ void main() {
     await tester.pump();
 
     expect(find.text('Pokémon Storm Silver'), findsWidgets);
-    expect(find.text('SAVE SLOTS'), findsOneWidget);
-    expect(find.text('SLOT 1'), findsOneWidget);
-    expect(find.text('SLOT 2'), findsOneWidget);
-    expect(find.text('SLOT 3'), findsOneWidget);
-    expect(find.text('SLOT 4'), findsOneWidget);
+    expect(find.text('SAVE INSTANCES'), findsOneWidget);
+    expect(find.text('INSTANCE 1'), findsOneWidget);
+    expect(find.text('INSTANCE 2'), findsOneWidget);
+    expect(find.text('INSTANCE 3'), findsOneWidget);
+    expect(find.text('INSTANCE 4'), findsOneWidget);
+    expect(find.text('Add Instance'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -248,7 +261,7 @@ void main() {
     );
 
     await tester.pump();
-    expect(find.text('Export Slot 1 Save'), findsOneWidget);
+    expect(find.text('Export Instance 1'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

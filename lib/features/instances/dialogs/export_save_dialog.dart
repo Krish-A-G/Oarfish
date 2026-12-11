@@ -72,9 +72,11 @@ class _ExportSaveDialogState extends State<ExportSaveDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final ext = widget.slot.batterySavePath.toLowerCase().endsWith('.dsv') ? 'dsv' : 'sav';
     final suggestedFileName = SaveExportService.generateExportFileName(
       gameTitle: widget.game.title,
       slotNumber: widget.slot.slotNumber,
+      extension: ext,
     );
 
     return AlertDialog(
@@ -92,7 +94,7 @@ class _ExportSaveDialogState extends State<ExportSaveDialog> {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Export Slot ${widget.slot.slotNumber} Save',
+              'Export Instance ${widget.slot.slotNumber}',
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
             ),
           ),
@@ -109,7 +111,16 @@ class _ExportSaveDialogState extends State<ExportSaveDialog> {
             ),
             const SizedBox(height: 6),
             Text(
-              'Target: $suggestedFileName',
+              'Source: ${widget.slot.saveFileDisplayName}',
+              style: const TextStyle(
+                color: AppTheme.textSecondary,
+                fontSize: 11,
+                fontFamily: 'monospace',
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Export as: $suggestedFileName',
               style: const TextStyle(
                 color: AppTheme.primaryOrange,
                 fontSize: 12,
@@ -119,13 +130,13 @@ class _ExportSaveDialogState extends State<ExportSaveDialog> {
             ),
             const SizedBox(height: 10),
             const Text(
-              'Export your battery save file to external storage or backups. You can use it in other emulators or transfer it to another device.',
+              'Export a copy of this instance battery save to another location.',
               style: TextStyle(color: AppTheme.textSecondary, fontSize: 12, height: 1.4),
             ),
             const SizedBox(height: 12),
-            const Text(
-              'Format: Standard Raw Battery Save (.sav)',
-              style: TextStyle(color: AppTheme.primaryOrange, fontSize: 11, fontWeight: FontWeight.bold),
+            Text(
+              'Format: Battery Save (.$ext)',
+              style: const TextStyle(color: AppTheme.primaryOrange, fontSize: 11, fontWeight: FontWeight.bold),
             ),
           ],
         ),
@@ -151,7 +162,7 @@ class _ExportSaveDialogState extends State<ExportSaveDialog> {
                   height: 14,
                   child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
                 )
-              : const Text('Export .sav'),
+              : Text('Export .$ext'),
         ),
       ],
     );

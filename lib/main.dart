@@ -11,6 +11,10 @@ import 'services/settings_service.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  // Bound image cache to control artwork/UI memory usage on Android
+  PaintingBinding.instance.imageCache.maximumSize = 80;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 32 << 20; // 32 MB
+
   // Initialize centralized settings and apply configured orientation
   final settings = SettingsService();
   await settings.initialize();

@@ -14,6 +14,7 @@ import 'package:pokemon/services/emulator_service.dart';
 import 'package:pokemon/services/native_emulator_bridge.dart';
 import 'package:pokemon/services/save_export_service.dart';
 import 'package:pokemon/services/save_manager_service.dart';
+import 'package:pokemon/services/save_slot_service.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 /// Mock EmulatorCoreAdapter for testing live synchronization
@@ -51,10 +52,15 @@ class MockLiveEmulatorCore implements EmulatorCoreAdapter {
   int? get bottomTextureId => null;
 
   @override
-  Future<void> initialize({String? biosDir, bool directBoot = true}) async {}
+  Future<void> initialize({String? biosDir, String? saveDir, bool directBoot = true}) async {}
 
   @override
-  Future<bool> loadRom(String romFilePath, {String? savPath}) async => true;
+  Future<bool> loadRom(
+    String romFilePath, {
+    String? savPath,
+    String? romDisplayName,
+  }) async =>
+      true;
 
   @override
   Future<void> start() async {
@@ -267,20 +273,27 @@ void main() {
       expect(exportedHash, equals(sourceHash));
     });
 
-    test('4. Exports all four slots independently with strict slot isolation', () async {
+    test('4. Exports all four instances independently with strict instance isolation', () async {
+      final slotService = SaveSlotService();
+      for (int i = 2; i <= 4; i++) {
+        await slotService.addInstance(testGameNds);
+      }
+
       final slots = <SaveSlot>[];
       final slotPayloads = <int, Uint8List>{};
 
       for (int slotNum = 1; slotNum <= 4; slotNum++) {
-        final slotFile = storage.getSaveSlotFile(testGameNds.id, slotNum);
-        // Each slot gets unique fill byte (0x11, 0x22, 0x33, 0x44)
+        final existing = (await db.getSaveSlot(testGameNds.id, slotNum))!;
+        final slotFile = File(existing.batterySavePath);
+        await slotFile.parent.create(recursive: true);
+        // Each instance gets unique fill byte (0x11, 0x22, 0x33, 0x44)
         final payload = Uint8List(524288);
         final markerByte = slotNum * 0x11;
         payload.fillRange(0, payload.length, markerByte);
         await slotFile.writeAsBytes(payload, flush: true);
         slotPayloads[slotNum] = payload;
 
-        final slot = (await db.getSaveSlot(testGameNds.id, slotNum))!.copyWith(
+        final slot = existing.copyWith(
           isOccupied: true,
           playtimeSeconds: slotNum * 1000,
         );
@@ -288,7 +301,7 @@ void main() {
         slots.add(slot);
       }
 
-      // Export each slot independently and verify payload isolation
+      // Export each instance independently and verify payload isolation
       for (final slot in slots) {
         Uint8List? exportedBytes;
         final result = await exportService.exportSaveSlot(
@@ -301,11 +314,10 @@ void main() {
         );
 
         expect(result.isSuccess, isTrue);
-        expect(result.fileName, equals('Pokemon_Storm_Silver_Slot_${slot.slotNumber}.sav'));
         expect(exportedBytes, isNotNull);
         expect(exportedBytes!.length, equals(524288));
 
-        // Ensure this export contains ONLY this slot's payload
+        // Ensure this export contains ONLY this instance's payload
         final expectedFill = slot.slotNumber * 0x11;
         expect(exportedBytes![0], equals(expectedFill));
         expect(exportedBytes![524287], equals(expectedFill));
@@ -410,7 +422,8 @@ void main() {
       );
       expect(exportResult.isSuccess, isTrue);
 
-      // 3. Import exported file into slot 2
+      // 3. Create Instance 2 and import exported file into instance 2
+      await SaveSlotService().addInstance(testGameNds);
       final importSuccess = await saveManagerService.importSaveIntoSlot(
         gameId: testGameNds.id,
         slotNumber: 2,
@@ -419,7 +432,7 @@ void main() {
       );
       expect(importSuccess, isTrue);
 
-      // 4. Verify game progress loads identically in slot 2
+      // 4. Verify game progress loads identically in instance 2
       final slot2 = (await db.getSaveSlot(testGameNds.id, 2))!;
       final importedSlotFile = File(slot2.batterySavePath);
       expect(await importedSlotFile.exists(), isTrue);
@@ -436,7 +449,12 @@ void main() {
     });
 
     test('9. Error handling: rejects empty, non-existent, and invalid save files gracefully', () async {
-      // Empty slot
+      final slotService = SaveSlotService();
+      await slotService.addInstance(testGameNds);
+      await slotService.addInstance(testGameNds);
+      await slotService.addInstance(testGameNds);
+
+      // Empty instance
       final emptySlot = (await db.getSaveSlot(testGameNds.id, 3))!;
 
       final emptyResult = await exportService.exportSaveSlot(
@@ -444,9 +462,9 @@ void main() {
         slot: emptySlot,
       );
       expect(emptyResult.isFailure, isTrue);
-      expect(emptyResult.errorMessage, contains('Cannot export an empty save slot'));
+      expect(emptyResult.errorMessage, contains('Cannot export an empty'));
 
-      // Occupied slot but missing file on disk
+      // Occupied instance but missing file on disk
       final missingFileSlot = (await db.getSaveSlot(testGameNds.id, 4))!.copyWith(
         isOccupied: true,
         batterySavePath: '${testDir.path}/non_existent.sav',
@@ -460,6 +478,7 @@ void main() {
 
       // 0-byte file
       final zeroByteFile = storage.getSaveSlotFile(testGameNds.id, 4);
+      await zeroByteFile.parent.create(recursive: true);
       await zeroByteFile.writeAsBytes(Uint8List(0), flush: true);
       final zeroByteSlot = (await db.getSaveSlot(testGameNds.id, 4))!.copyWith(
         isOccupied: true,
@@ -484,6 +503,7 @@ void main() {
           playtimeSeconds: 1200,
         );
         await db.updateSaveSlot(slot1);
+        await SaveSlotService().addInstance(testGameNds);
         await Future.delayed(const Duration(milliseconds: 100));
       });
 

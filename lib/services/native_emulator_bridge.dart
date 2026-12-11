@@ -21,6 +21,7 @@ class NativeEmulatorBridge {
   static Future<bool> initCore(
     PlatformType platform, {
     String? biosDir,
+    String? saveDir,
     bool directBoot = true,
   }) async {
     if (!isNativeSupported) return true;
@@ -28,6 +29,7 @@ class NativeEmulatorBridge {
       final result = await _channel.invokeMethod<bool>('initCore', {
         'platform': platform == PlatformType.gba ? 0 : 1,
         'biosDir': biosDir,
+        'saveDir': saveDir ?? biosDir,
         'directBoot': directBoot,
       });
       return result ?? false;
@@ -130,12 +132,17 @@ class NativeEmulatorBridge {
     }
   }
 
-  static Future<bool> loadRom(String romPath, {String? savPath}) async {
+  static Future<bool> loadRom(
+    String romPath, {
+    String? savPath,
+    String? romDisplayName,
+  }) async {
     if (!isNativeSupported) return true;
     try {
       final result = await _channel.invokeMethod<bool>('loadRom', {
         'romPath': romPath,
         'savPath': savPath ?? '',
+        'romDisplayName': romDisplayName ?? '',
       });
       return result ?? false;
     } catch (_) {
@@ -208,6 +215,47 @@ class NativeEmulatorBridge {
     } catch (_) {
       return false;
     }
+  }
+
+  static Future<bool> flushActiveSave() async {
+    if (!isNativeSupported) return true;
+    try {
+      final result = await _channel.invokeMethod<bool>('flushActiveSave');
+      return result ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<String> getLastSaveError() async {
+    if (!isNativeSupported) return '';
+    try {
+      return await _channel.invokeMethod<String>('getLastSaveError') ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static Future<int> getAndroidGameMode() async {
+    if (!isNativeSupported) return 0;
+    try {
+      return await _channel.invokeMethod<int>('getGameMode') ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  static Future<void> setAndroidGameState({
+    required bool isLoading,
+    required bool isPlaying,
+  }) async {
+    if (!isNativeSupported) return;
+    try {
+      await _channel.invokeMethod('setGameState', {
+        'isLoading': isLoading,
+        'isPlaying': isPlaying,
+      });
+    } catch (_) {}
   }
 
   static Future<void> deinit() async {

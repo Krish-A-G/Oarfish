@@ -51,8 +51,8 @@ void main() {
     }
   });
 
-  group('1. Architecture & 4-Slot Seeding Tests', () {
-    test('Every imported game receives exactly 4 dedicated save slots', () async {
+  group('1. Architecture & 1-Instance Seeding Tests', () {
+    test('Every newly added game initially receives 1 save instance and can add dynamically', () async {
       final fakeGba = File('${testDir.path}/Emerald.gba');
       final dummyGbaHeader = Uint8List(512);
       const title = 'POKEMON EMER';
@@ -64,14 +64,19 @@ void main() {
       expect(game.title, equals('Pokémon Emerald (USA)'));
       expect(game.platform, equals(PlatformType.gba));
 
+      final initialSlots = await slotService.getSlotsForGame(game.id);
+      expect(initialSlots.length, equals(1));
+      expect(initialSlots.first.slotNumber, equals(1));
+      expect(initialSlots.first.isOccupied, isFalse);
+      expect(initialSlots.first.playtimeSeconds, equals(0));
+      expect(initialSlots.first.gameId, equals(game.id));
+
+      // Can dynamically add instances 2, 3, 4 without cap
+      await slotService.addInstance(game);
+      await slotService.addInstance(game);
+      await slotService.addInstance(game);
       final slots = await slotService.getSlotsForGame(game.id);
-      expect(slots.length, equals(4));
       expect(slots.map((s) => s.slotNumber).toList(), equals([1, 2, 3, 4]));
-      for (final slot in slots) {
-        expect(slot.isOccupied, isFalse);
-        expect(slot.playtimeSeconds, equals(0));
-        expect(slot.gameId, equals(game.id));
-      }
     });
 
     test('All 4 slots per game have isolated, distinct file paths', () async {
@@ -165,7 +170,7 @@ void main() {
   });
 
   group('4. Save Slot Lifecycle & Independence Tests', () {
-    test('Option A: Start New Game initializes clean slot without touching others', () async {
+    test('Option A: Start New Game initializes clean instance without touching others', () async {
       final fakeGba = File('${testDir.path}/Sapphire.gba');
       final dummy = Uint8List(512);
       dummy.setRange(0xA0, 0xA0 + 12, ascii.encode('POKEMON SAPP'));
@@ -173,6 +178,7 @@ void main() {
       await fakeGba.writeAsBytes(dummy);
       final game = await importService.importRom(fakeGba);
 
+      await slotService.addInstance(game);
       final slot1 = await slotService.startNewGame(game: game, slotNumber: 1);
       expect(slot1.isOccupied, isTrue);
       expect(slot1.playtimeSeconds, equals(0));
@@ -181,13 +187,16 @@ void main() {
       expect(slot2!.isOccupied, isFalse);
     });
 
-    test('Option B: Import Existing Save validates and populates slot', () async {
+    test('Option B: Import Existing Save validates and populates dynamic instance', () async {
       final fakeGba = File('${testDir.path}/LeafGreen.gba');
       final dummy = Uint8List(512);
       dummy.setRange(0xA0, 0xA0 + 12, ascii.encode('POKEMON LEAF'));
       dummy.setRange(0xAC, 0xB0, ascii.encode('BPGE'));
       await fakeGba.writeAsBytes(dummy);
       final game = await importService.importRom(fakeGba);
+
+      await slotService.addInstance(game);
+      await slotService.addInstance(game);
 
       final extSave = File('${testDir.path}/existing.sav');
       final dummySave = Uint8List(131072);
@@ -202,7 +211,7 @@ void main() {
       expect((await fileOnDisk.readAsBytes())[0], equals(0x55));
     });
 
-    test('4 Slots maintain strictly independent progress and playtime', () async {
+    test('Multiple instances maintain strictly independent progress and playtime', () async {
       final fakeGba = File('${testDir.path}/Emerald_indep.gba');
       final dummy = Uint8List(512);
       dummy.setRange(0xA0, 0xA0 + 12, ascii.encode('POKEMON EMER'));
@@ -210,6 +219,7 @@ void main() {
       await fakeGba.writeAsBytes(dummy);
       final game = await importService.importRom(fakeGba);
 
+      await slotService.addInstance(game);
       await slotService.startNewGame(game: game, slotNumber: 1);
       await slotService.startNewGame(game: game, slotNumber: 2);
 

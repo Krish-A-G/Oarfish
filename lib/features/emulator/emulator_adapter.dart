@@ -15,8 +15,12 @@ abstract class EmulatorCoreAdapter {
   int? get topTextureId;
   int? get bottomTextureId;
 
-  Future<void> initialize({String? biosDir, bool directBoot = true});
-  Future<bool> loadRom(String romFilePath, {String? savPath});
+  Future<void> initialize({String? biosDir, String? saveDir, bool directBoot = true});
+  Future<bool> loadRom(
+    String romFilePath, {
+    String? savPath,
+    String? romDisplayName,
+  });
   Future<void> start();
   Future<void> pause();
   Future<void> resume();

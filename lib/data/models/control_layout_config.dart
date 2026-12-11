@@ -1,9 +1,83 @@
+enum ControlLayoutMode {
+  classic,
+  dualJoystick,
+  povJoystick;
+
+  String get displayName {
+    switch (this) {
+      case ControlLayoutMode.classic:
+        return 'Classic';
+      case ControlLayoutMode.dualJoystick:
+        return 'Dual Joystick';
+      case ControlLayoutMode.povJoystick:
+        return 'POV Joystick + Buttons';
+    }
+  }
+
+  String get shortLabel {
+    switch (this) {
+      case ControlLayoutMode.classic:
+        return 'Classic';
+      case ControlLayoutMode.dualJoystick:
+        return 'Dual Stick';
+      case ControlLayoutMode.povJoystick:
+        return 'POV + Pad';
+    }
+  }
+
+  static ControlLayoutMode fromString(String? value) {
+    switch (value) {
+      case 'dualJoystick':
+        return ControlLayoutMode.dualJoystick;
+      case 'povJoystick':
+        return ControlLayoutMode.povJoystick;
+      case 'classic':
+      default:
+        return ControlLayoutMode.classic;
+    }
+  }
+}
+
+enum PovMappingMode {
+  shoulderAndFace, // Horizontal -> L/R, Vertical -> X/Y (ideal for GBA/NDS camera rotation)
+  faceButtons,     // Up/Down/Left/Right -> X/B/Y/A
+  touchscreenDrag; // Drives DS bottom-screen camera drag around center
+
+  String get displayName {
+    switch (this) {
+      case PovMappingMode.shoulderAndFace:
+        return 'L/R + X/Y Camera';
+      case PovMappingMode.faceButtons:
+        return 'A/B/X/Y Camera';
+      case PovMappingMode.touchscreenDrag:
+        return 'DS Touch Camera';
+    }
+  }
+
+  static PovMappingMode fromString(String? value) {
+    switch (value) {
+      case 'faceButtons':
+        return PovMappingMode.faceButtons;
+      case 'touchscreenDrag':
+        return PovMappingMode.touchscreenDrag;
+      case 'shoulderAndFace':
+      default:
+        return PovMappingMode.shoulderAndFace;
+    }
+  }
+}
+
 enum ControlElement {
   dpad,
   actionCluster,
   startSelect,
   lShoulder,
   rShoulder,
+  povJoystick,
+  leftJoystick,
+  movementButtons,
+  selectButton,
+  startButton,
 }
 
 class ElementLayout {
@@ -88,12 +162,66 @@ class ControlLayoutProfile {
 
   static ControlLayoutProfile defaultLandscape() {
     return const ControlLayoutProfile(elements: {
-      ControlElement.dpad: ElementLayout(normalizedX: 0.12, normalizedY: 0.72, scale: 1.0),
-      ControlElement.actionCluster: ElementLayout(normalizedX: 0.88, normalizedY: 0.72, scale: 1.0),
+      ControlElement.dpad: ElementLayout(normalizedX: 0.50, normalizedY: 0.50, scale: 1.0),
+      ControlElement.actionCluster: ElementLayout(normalizedX: 0.50, normalizedY: 0.50, scale: 1.0),
       ControlElement.startSelect: ElementLayout(normalizedX: 0.50, normalizedY: 0.92, scale: 0.9),
-      ControlElement.lShoulder: ElementLayout(normalizedX: 0.08, normalizedY: 0.22, scale: 1.0),
-      ControlElement.rShoulder: ElementLayout(normalizedX: 0.92, normalizedY: 0.22, scale: 1.0),
+      ControlElement.lShoulder: ElementLayout(normalizedX: 0.28, normalizedY: 0.10, scale: 1.0),
+      ControlElement.rShoulder: ElementLayout(normalizedX: 0.72, normalizedY: 0.10, scale: 1.0),
+      ControlElement.selectButton: ElementLayout(normalizedX: 0.50, normalizedY: 0.90, scale: 1.0),
+      ControlElement.startButton: ElementLayout(normalizedX: 0.34, normalizedY: 0.90, scale: 1.0),
     });
+  }
+
+  static ControlLayoutProfile defaultPortraitForMode(ControlLayoutMode mode) {
+    switch (mode) {
+      case ControlLayoutMode.dualJoystick:
+        return const ControlLayoutProfile(elements: {
+          ControlElement.leftJoystick: ElementLayout(normalizedX: 0.19, normalizedY: 0.55, scale: 1.0),
+          ControlElement.actionCluster: ElementLayout(normalizedX: 0.50, normalizedY: 0.55, scale: 1.0),
+          ControlElement.povJoystick: ElementLayout(normalizedX: 0.81, normalizedY: 0.55, scale: 1.0),
+          ControlElement.startSelect: ElementLayout(normalizedX: 0.50, normalizedY: 0.88, scale: 1.0),
+          ControlElement.lShoulder: ElementLayout(normalizedX: 0.15, normalizedY: 0.15, scale: 1.0),
+          ControlElement.rShoulder: ElementLayout(normalizedX: 0.85, normalizedY: 0.15, scale: 1.0),
+        });
+      case ControlLayoutMode.povJoystick:
+        return const ControlLayoutProfile(elements: {
+          ControlElement.movementButtons: ElementLayout(normalizedX: 0.19, normalizedY: 0.55, scale: 1.0),
+          ControlElement.actionCluster: ElementLayout(normalizedX: 0.50, normalizedY: 0.55, scale: 1.0),
+          ControlElement.povJoystick: ElementLayout(normalizedX: 0.81, normalizedY: 0.55, scale: 1.0),
+          ControlElement.startSelect: ElementLayout(normalizedX: 0.50, normalizedY: 0.88, scale: 1.0),
+          ControlElement.lShoulder: ElementLayout(normalizedX: 0.15, normalizedY: 0.15, scale: 1.0),
+          ControlElement.rShoulder: ElementLayout(normalizedX: 0.85, normalizedY: 0.15, scale: 1.0),
+        });
+      case ControlLayoutMode.classic:
+        return defaultPortrait();
+    }
+  }
+
+  static ControlLayoutProfile defaultLandscapeForMode(ControlLayoutMode mode) {
+    switch (mode) {
+      case ControlLayoutMode.dualJoystick:
+        return const ControlLayoutProfile(elements: {
+          ControlElement.leftJoystick: ElementLayout(normalizedX: 0.50, normalizedY: 0.50, scale: 1.0),
+          ControlElement.povJoystick: ElementLayout(normalizedX: 0.50, normalizedY: 0.36, scale: 1.0),
+          ControlElement.actionCluster: ElementLayout(normalizedX: 0.50, normalizedY: 0.72, scale: 1.0),
+          ControlElement.lShoulder: ElementLayout(normalizedX: 0.28, normalizedY: 0.10, scale: 1.0),
+          ControlElement.rShoulder: ElementLayout(normalizedX: 0.72, normalizedY: 0.10, scale: 1.0),
+          ControlElement.selectButton: ElementLayout(normalizedX: 0.50, normalizedY: 0.90, scale: 1.0),
+          ControlElement.startButton: ElementLayout(normalizedX: 0.34, normalizedY: 0.90, scale: 1.0),
+        });
+      case ControlLayoutMode.povJoystick:
+        return const ControlLayoutProfile(elements: {
+          ControlElement.movementButtons: ElementLayout(normalizedX: 0.50, normalizedY: 0.50, scale: 1.0),
+          ControlElement.povJoystick: ElementLayout(normalizedX: 0.50, normalizedY: 0.36, scale: 1.0),
+          ControlElement.actionCluster: ElementLayout(normalizedX: 0.50, normalizedY: 0.72, scale: 1.0),
+          ControlElement.lShoulder: ElementLayout(normalizedX: 0.28, normalizedY: 0.10, scale: 1.0),
+          ControlElement.rShoulder: ElementLayout(normalizedX: 0.72, normalizedY: 0.10, scale: 1.0),
+          ControlElement.selectButton: ElementLayout(normalizedX: 0.50, normalizedY: 0.90, scale: 1.0),
+          ControlElement.startButton: ElementLayout(normalizedX: 0.34, normalizedY: 0.90, scale: 1.0),
+        });
+      case ControlLayoutMode.classic:
+        return defaultLandscape();
+    }
   }
 }
 
@@ -121,12 +249,23 @@ class ControlLayoutConfig {
         'landscape': landscape.toJson(),
       };
 
-  factory ControlLayoutConfig.fromJson(Map<String, dynamic> json) {
-    final portMap = json['portrait'] is Map ? Map<String, dynamic>.from(json['portrait'] as Map) : null;
-    final landMap = json['landscape'] is Map ? Map<String, dynamic>.from(json['landscape'] as Map) : null;
+  factory ControlLayoutConfig.fromJson(
+    Map<String, dynamic> json, {
+    ControlLayoutMode mode = ControlLayoutMode.classic,
+  }) {
+    final portMap = json['portrait'] is Map
+        ? Map<String, dynamic>.from(json['portrait'] as Map)
+        : null;
+    final landMap = json['landscape'] is Map
+        ? Map<String, dynamic>.from(json['landscape'] as Map)
+        : null;
     return ControlLayoutConfig(
-      portrait: portMap != null ? ControlLayoutProfile.fromJson(portMap) : ControlLayoutProfile.defaultPortrait(),
-      landscape: landMap != null ? ControlLayoutProfile.fromJson(landMap) : ControlLayoutProfile.defaultLandscape(),
+      portrait: portMap != null
+          ? ControlLayoutProfile.fromJson(portMap)
+          : ControlLayoutProfile.defaultPortraitForMode(mode),
+      landscape: landMap != null
+          ? ControlLayoutProfile.fromJson(landMap)
+          : ControlLayoutProfile.defaultLandscapeForMode(mode),
     );
   }
 
@@ -134,6 +273,13 @@ class ControlLayoutConfig {
     return ControlLayoutConfig(
       portrait: ControlLayoutProfile.defaultPortrait(),
       landscape: ControlLayoutProfile.defaultLandscape(),
+    );
+  }
+
+  static ControlLayoutConfig defaultsForMode(ControlLayoutMode mode) {
+    return ControlLayoutConfig(
+      portrait: ControlLayoutProfile.defaultPortraitForMode(mode),
+      landscape: ControlLayoutProfile.defaultLandscapeForMode(mode),
     );
   }
 }

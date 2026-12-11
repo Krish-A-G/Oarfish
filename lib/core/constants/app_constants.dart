@@ -1,9 +1,6 @@
 class AppConstants {
   static const String appName = 'Oarfish';
-  static const String appVersion = '1.0.0';
-
-  // Instance slots count (strictly 4)
-  static const int maxInstances = 4;
+  static const String appVersion = '2.0.0';
 
   // Maximum rolling backups retained per instance
   static const int maxBackupsPerInstance = 5;
@@ -15,10 +12,10 @@ class AppConstants {
 
   // Supported save extensions
   static const List<String> gbaSaveExtensions = ['.sav'];
-  static const List<String> ndsSaveExtensions = ['.sav', '.dsv'];
+  static const List<String> ndsSaveExtensions = ['.dsv', '.sav'];
   static const List<String> supportedSaveExtensions = ['.sav', '.dsv'];
 
-  // DeSmuME DSV Magic Footer string (512 bytes)
+  // DeSmuME DSV Magic Footer strings
   static const String desmumeFooterMagic =
       '|<--Fit concentric circles here to make this headline simpler-->|';
   static const int desmumeFooterSize = 512;
@@ -32,5 +29,5 @@ class AppConstants {
 
   // Database
   static const String databaseName = 'pokevault_v1.db';
-  static const int databaseVersion = 1;
+  static const int databaseVersion = 3;
 }

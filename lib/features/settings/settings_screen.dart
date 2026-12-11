@@ -2,7 +2,10 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import '../../core/theme/app_theme.dart';
+import '../../data/models/control_layout_config.dart';
 import '../../services/bios_service.dart';
+import '../../services/rom_folder_service.dart';
+import '../../services/saf_bridge.dart';
 import '../../services/settings_service.dart';
 import '../../widgets/glass_card.dart';
 
@@ -17,7 +20,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final SettingsService _settingsService = SettingsService();
   final BiosService _biosService = BiosService();
 
-  // Nintendo DS BIOS & Firmware state
+  // Optional DS System Files state
   bool _directBoot = true;
   final Map<BiosFileType, bool> _biosPresent = {};
   final Map<BiosFileType, int> _biosFileSizes = {};
@@ -107,7 +110,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('${type.fileName} imported successfully (${validation.fileSizeBytes} B)!'),
+            content: Text('${type.fileName} imported (${validation.fileSizeBytes} B)'),
             backgroundColor: AppTheme.successGreen,
           ),
         );
@@ -189,6 +192,107 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: ListView(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         children: [
+          // 0. ROM Folder Management
+          _buildSectionHeader('ROM LIBRARY FOLDER'),
+          GlassCard(
+            padding: const EdgeInsets.all(AppTheme.space12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.folder_outlined,
+                      color: AppTheme.primaryOrange,
+                      size: 18,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'ROM Folder',
+                            style: TextStyle(
+                              color: AppTheme.textPrimary,
+                              fontSize: 13,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _settingsService.romFolderUri ?? 'No folder selected',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: AppTheme.textSecondary,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton(
+                      onPressed: () async {
+                        final messenger = ScaffoldMessenger.of(context);
+                        final uri = await SafBridge.pickRomFolder();
+                        if (uri == null || uri.isEmpty) return;
+                        await _settingsService.setRomFolderUri(uri);
+                        await RomFolderService().scanLibrary(folderUri: uri);
+                        if (!mounted) return;
+                        setState(() {});
+                        messenger.showSnackBar(
+                          const SnackBar(
+                            content: Text('ROM folder updated'),
+                            backgroundColor: AppTheme.successGreen,
+                          ),
+                        );
+                      },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppTheme.primaryOrange,
+                        side: const BorderSide(color: AppTheme.primaryOrange),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                      ),
+                      child: Text(
+                        _settingsService.hasRomFolder ? 'Change' : 'Select',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
+                const Divider(color: AppTheme.cardBorder, height: 18),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: const Text(
+                    'Scan Subfolders',
+                    style: TextStyle(
+                      color: AppTheme.textPrimary,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13,
+                    ),
+                  ),
+                  subtitle: const Text(
+                    'Discover ROMs inside nested subdirectories',
+                    style: TextStyle(
+                      color: AppTheme.textSecondary,
+                      fontSize: 11,
+                    ),
+                  ),
+                  value: _settingsService.includeSubfolders,
+                  activeThumbColor: AppTheme.primaryOrange,
+                  onChanged: (val) => _settingsService.setIncludeSubfolders(val),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: AppTheme.space20),
+
           // 1. Audio & Emulation Speed
           _buildSectionHeader('AUDIO & SPEED'),
           GlassCard(
@@ -234,6 +338,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       underline: const SizedBox.shrink(),
                       style: const TextStyle(color: AppTheme.primaryOrange, fontWeight: FontWeight.bold, fontSize: 13),
                       items: const [
+                        DropdownMenuItem(value: 1.0, child: Text('1.0x (Normal)')),
                         DropdownMenuItem(value: 1.5, child: Text('1.5x')),
                         DropdownMenuItem(value: 2.0, child: Text('2.0x')),
                         DropdownMenuItem(value: 3.0, child: Text('3.0x')),
@@ -268,7 +373,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text('Default Orientation', style: TextStyle(color: AppTheme.textPrimary, fontSize: 13, fontWeight: FontWeight.bold)),
-                          Text('Screen orientation behavior during gameplay', style: TextStyle(color: AppTheme.textSecondary, fontSize: 11)),
+                          Text('Screen orientation during gameplay', style: TextStyle(color: AppTheme.textSecondary, fontSize: 11)),
                         ],
                       ),
                     ),
@@ -313,7 +418,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           const SizedBox(height: 18),
 
-          // 3. Virtual Controls & Touch
+          // 3. Virtual Controls & Haptics (Includes Global Default Control Layout)
           _buildSectionHeader('VIRTUAL CONTROLS & HAPTICS'),
           GlassCard(
             backgroundColor: AppTheme.surfaceElevated,
@@ -321,29 +426,55 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Flexible(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Default Control Layout', style: TextStyle(color: AppTheme.textPrimary, fontSize: 13, fontWeight: FontWeight.bold)),
+                          Text('Used for games without an override', style: TextStyle(color: AppTheme.textSecondary, fontSize: 11)),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    DropdownButton<ControlLayoutMode>(
+                      value: _settingsService.defaultControlLayoutMode,
+                      dropdownColor: AppTheme.surfaceElevated,
+                      underline: const SizedBox.shrink(),
+                      style: const TextStyle(color: AppTheme.primaryOrange, fontWeight: FontWeight.bold, fontSize: 12),
+                      items: ControlLayoutMode.values
+                          .map((mode) => DropdownMenuItem(value: mode, child: Text(mode.displayName)))
+                          .toList(),
+                      onChanged: (val) {
+                        if (val != null) _settingsService.setDefaultControlLayoutMode(val);
+                      },
+                    ),
+                  ],
+                ),
+                const Divider(),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Haptic Feedback', style: TextStyle(color: AppTheme.textPrimary, fontWeight: FontWeight.bold, fontSize: 13)),
-                  subtitle: const Text('Vibrate gently on virtual button and D-pad presses', style: TextStyle(color: AppTheme.textSecondary, fontSize: 11)),
+                  subtitle: const Text('Vibrate gently on virtual button presses', style: TextStyle(color: AppTheme.textSecondary, fontSize: 11)),
                   value: _settingsService.hapticsEnabled,
                   activeThumbColor: AppTheme.primaryOrange,
                   onChanged: (val) => _settingsService.setHapticsEnabled(val),
                 ),
                 const Divider(),
-                const SizedBox(height: 4),
-                const Text(
-                  'Button positioning and sizing are customized per game from each game\'s details screen, or live during gameplay via the quick menu.',
-                  style: TextStyle(color: AppTheme.textSecondary, fontSize: 11),
-                ),
-                const SizedBox(height: 10),
-                OutlinedButton.icon(
-                  onPressed: _confirmResetControls,
-                  style: OutlinedButton.styleFrom(
-                    side: const BorderSide(color: AppTheme.cardBorder),
-                    padding: const EdgeInsets.symmetric(vertical: 10),
+                const SizedBox(height: 6),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: _confirmResetControls,
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: AppTheme.cardBorder),
+                      padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+                    ),
+                    icon: const Icon(Icons.restore_rounded, size: 16, color: AppTheme.textSecondary),
+                    label: const Text('Reset Default Control Layout', style: TextStyle(color: AppTheme.textSecondary, fontSize: 12)),
                   ),
-                  icon: const Icon(Icons.restore_rounded, size: 16, color: AppTheme.textSecondary),
-                  label: const Text('Reset Default Control Layout', style: TextStyle(color: AppTheme.textSecondary, fontSize: 12)),
                 ),
               ],
             ),
@@ -351,7 +482,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           const SizedBox(height: 18),
 
-          // 4. Optional Nintendo DS System Files (melonDS)
+          // 4. Optional Nintendo DS System Files (No core names displayed)
           _buildSectionHeader('NINTENDO DS BIOS & FIRMWARE (OPTIONAL)'),
           GlassCard(
             backgroundColor: AppTheme.surfaceElevated,
@@ -369,8 +500,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                         subtitle: Text(
                           _directBoot
-                              ? 'Enabled: melonDS boots ROMs directly into memory without requiring external BIOS files. (Recommended).'
-                              : 'Disabled: melonDS boots via Nintendo DS firmware menu. Requires bios7.bin, bios9.bin, and firmware.bin.',
+                              ? 'Enabled: Boots ROMs directly without external BIOS files.'
+                              : 'Disabled: Boots via DS firmware menu (requires BIOS files).',
                           style: TextStyle(
                             color: _directBoot ? AppTheme.successGreen : AppTheme.mutedOrange,
                             fontSize: 11,
@@ -472,6 +603,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ],
                 ),
               ],
+            ),
+          ),
+
+          const SizedBox(height: 20),
+
+          // Small, unobtrusive attribution strictly at the very bottom
+          const Center(
+            child: Text(
+              'Powered by melonDS and mGBA',
+              style: TextStyle(
+                color: AppTheme.textMuted,
+                fontSize: 11,
+                letterSpacing: 0.3,
+              ),
             ),
           ),
           const SizedBox(height: 24),

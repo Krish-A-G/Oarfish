@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+import '../data/database/app_database.dart';
 import '../data/models/game.dart';
 import '../data/models/save_backup.dart';
 import '../data/models/save_slot.dart';
@@ -10,6 +12,8 @@ import '../features/emulator/emulator_adapter_impl.dart';
 import 'backup_service.dart';
 import 'bios_service.dart';
 import 'native_emulator_bridge.dart';
+import 'saf_bridge.dart';
+import 'save_manager_service.dart';
 import 'save_slot_service.dart';
 import 'settings_service.dart';
 
@@ -23,6 +27,7 @@ class EmulatorService extends ChangeNotifier {
   final BiosService _biosService = BiosService();
   final AppStorageManager _storage = AppStorageManager();
   final SettingsService _settingsService = SettingsService();
+  final AppDatabase _db = AppDatabase();
 
   EmulatorCoreAdapter? _core;
   Game? _runningGame;
@@ -36,10 +41,28 @@ class EmulatorService extends ChangeNotifier {
   bool _hasSessionCheckpoint = false;
   bool _sessionStartedAsNew = false;
   bool _checkpointFailed = false;
+  String? _lastSaveError;
+
+  // Sequential async mutex preventing concurrent battery save / shutdown races
+  Future<void> _saveLockChain = Future<void>.value();
 
   bool get hasSessionCheckpoint => _hasSessionCheckpoint;
   bool get sessionStartedAsNew => _sessionStartedAsNew;
   bool get checkpointFailed => _checkpointFailed;
+  String? get lastSaveError => _lastSaveError;
+
+  Future<T> _withSaveLock<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _saveLockChain = _saveLockChain.then((_) async {
+      try {
+        final result = await action();
+        completer.complete(result);
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
 
   void toggleMute() {
     _isMuted = !_isMuted;
@@ -65,70 +88,192 @@ class EmulatorService extends ChangeNotifier {
   int? get topTextureId => _core?.topTextureId;
   int? get bottomTextureId => _core?.bottomTextureId;
 
-  /// Launches a specific game and save slot into the emulator
+  /// Launches a specific game and save instance into the emulator following strict safe ordering:
+  /// 1. Resolve ROM & verify folder/file accessibility
+  /// 2. Resolve expected save file path alongside ROM
+  /// 3. Read & validate existing save data BEFORE initializing core (never overwrite corrupted/unreadable saves)
+  /// 4. Clean core scratch directory & initialize core + load ROM
+  /// 5. Load & verify battery save into core before starting gameplay
   Future<bool> launchGame(Game game, SaveSlot slot) async {
     // 1. If a game is already running, exit cleanly first
     if (_runningGame != null) {
       await exitCurrentGame();
     }
 
-    // 2. Select and initialize core adapter
-    final platform = game.platform;
-    _core = PokeVaultCoreAdapter(platform: platform);
+    _lastSaveError = null;
+    await NativeEmulatorBridge.setAndroidGameState(isLoading: true, isPlaying: false);
 
-    await _biosService.initialize();
-    final directBoot = await _biosService.isDirectBootEnabled();
-    final biosDir = _biosService.biosDirectory.path;
+    // 2. Verify ROM accessibility before touching core or save state
+    if (game.isSafUri) {
+      if (game.folderUri != null && game.folderUri!.isNotEmpty) {
+        final access = await SafBridge.checkFolderAccess(game.folderUri!);
+        if (!access.isAccessible) {
+          await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
+          throw FileSystemException(
+            access.errorMessage ?? 'ROM folder is inaccessible or permission was revoked.',
+            game.romPath,
+          );
+        }
+      }
+    } else if (game.romPath.isNotEmpty) {
+      final romFile = File(game.romPath);
+      if (!await romFile.exists()) {
+        await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
+        throw FileSystemException('ROM file not found at ${game.romPath}', game.romPath);
+      }
+    }
 
-    await _core!.initialize(biosDir: biosDir, directBoot: directBoot);
+    // 3. Resolve authoritative instance save destination (SAF safsave:: or alongside ROM)
+    final currentSlot = (await _db.getSaveSlot(game.id, slot.slotNumber)) ?? slot;
+    String effectiveSavePath = currentSlot.batterySavePath;
+    if (effectiveSavePath.isEmpty) {
+      effectiveSavePath = _storage.resolveInstanceSavePath(game, currentSlot.slotNumber);
+    }
+    var effectiveSlot = currentSlot.batterySavePath == effectiveSavePath
+        ? currentSlot
+        : currentSlot.copyWith(batterySavePath: effectiveSavePath);
 
-    // 3. Load ROM
-    final romLoaded = await _core!.loadRom(game.romPath, savPath: slot.batterySavePath);
-    if (!romLoaded) {
+    // Clean up any leftover temp files from interrupted previous sessions
+    final savesDir = _storage.getGameSavesDirectory(game.id);
+    await _storage.recoverInterruptedWrites(savesDir);
+    if (!game.isSafUri && game.romPath.isNotEmpty) {
+      await _storage.recoverInterruptedWrites(Directory(p.dirname(game.romPath)));
+    }
+
+    // Read & validate existing battery save BEFORE initializing emulator core
+    final existingSaveBytes = await SafBridge.readSaveBytes(effectiveSlot.batterySavePath);
+    if (existingSaveBytes != null) {
+      final validation = SaveManagerService().validateSaveBytes(existingSaveBytes, game.platform);
+      if (!validation.isValid) {
+        final msg = 'Existing save file "${effectiveSlot.saveFileDisplayName}" cannot be loaded: '
+            '${validation.errorMessage ?? 'invalid format'}. Original file preserved.';
+        _lastSaveError = msg;
+        await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
+        throw StateError(msg);
+      }
+    } else if (effectiveSlot.isOccupied) {
+      final msg = 'Expected save file "${effectiveSlot.saveFileDisplayName}" was not found or could not be read. '
+          'Refusing to start a new game.';
+      _lastSaveError = msg;
+      await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
+      throw FileSystemException(msg, effectiveSlot.batterySavePath);
+    }
+
+    // Prepare clean isolated core scratch directory (remove any stale .sav/.srm before core init)
+    final isolatedSaveDir = _storage.getIsolatedSaveDir(game.id, effectiveSlot.slotNumber);
+    if (await isolatedSaveDir.exists()) {
+      for (final entity in isolatedSaveDir.listSync(followLinks: false)) {
+        if (entity is File) {
+          final lower = entity.path.toLowerCase();
+          if (lower.endsWith('.sav') || lower.endsWith('.srm') || lower.endsWith('.tmp')) {
+            try {
+              entity.deleteSync();
+            } catch (_) {}
+          }
+        }
+      }
+    } else {
+      await isolatedSaveDir.create(recursive: true);
+    }
+
+    // Ensure any stale unstarted adapter is released before initializing a new core
+    if (_core != null) {
       await _core!.release();
       _core = null;
-      throw FileSystemException('Failed to load ROM at ${game.romPath}');
     }
 
-    // 4. Checkpoint battery save for session rollback & load if exists
-    final batterySaveFile = File(slot.batterySavePath);
-    if (await batterySaveFile.exists() && await batterySaveFile.length() > 0) {
-      try {
-        final checkpointFile = _storage.getSessionCheckpointFile(game.id, slot.slotNumber);
-        if (!await checkpointFile.parent.exists()) {
-          await checkpointFile.parent.create(recursive: true);
-        }
-        await batterySaveFile.copy(checkpointFile.path);
-        _hasSessionCheckpoint = true;
-        _sessionStartedAsNew = false;
-        _checkpointFailed = false;
-      } catch (_) {
-        _hasSessionCheckpoint = false;
-        _sessionStartedAsNew = false;
-        _checkpointFailed = true;
+    // 4. Select and initialize core adapter with isolated scratch dir
+    final platform = game.platform;
+    final adapter = PokeVaultCoreAdapter(platform: platform);
+    _core = adapter;
+
+    try {
+      await _biosService.initialize();
+      final directBoot = await _biosService.isDirectBootEnabled();
+      final biosDir = _biosService.biosDirectory.path;
+
+      await adapter.initialize(
+        biosDir: biosDir,
+        saveDir: isolatedSaveDir.path,
+        directBoot: directBoot,
+      );
+
+      // 5. Load ROM via SAF file descriptor (Android content://) or local file path
+      final romLoaded = await adapter.loadRom(
+        game.romPath,
+        savPath: effectiveSlot.batterySavePath,
+        romDisplayName: game.effectiveRomFileName,
+      );
+      if (!romLoaded) {
+        throw FileSystemException('Failed to load ROM at ${game.romPath}', game.romPath);
       }
-      await _core!.loadBattery(batterySaveFile.path);
-    } else {
-      _hasSessionCheckpoint = false;
-      _sessionStartedAsNew = true;
-      _checkpointFailed = false;
-    }
 
-    // 5. Apply user settings (volume & default speed)
-    await _settingsService.initialize();
-    _core!.setVolume(_settingsService.audioVolume);
-    if (_settingsService.defaultFastForwardSpeed > 1.0) {
-      _core!.setFastForward(_settingsService.defaultFastForwardSpeed);
-    }
+      // 6. Checkpoint existing save for rollback & verify core loaded existing save data
+      bool loadedExisting = false;
+      if (existingSaveBytes != null && existingSaveBytes.isNotEmpty) {
+        try {
+          final checkpointFile = _storage.getSessionCheckpointFile(game.id, effectiveSlot.slotNumber);
+          await _storage.atomicWriteBytes(checkpointFile, existingSaveBytes);
+          _hasSessionCheckpoint = true;
+          _sessionStartedAsNew = false;
+          _checkpointFailed = false;
+        } catch (_) {
+          _hasSessionCheckpoint = false;
+          _sessionStartedAsNew = false;
+          _checkpointFailed = true;
+        }
 
-    // 6. Start emulation
-    await _core!.start();
+        loadedExisting = await adapter.loadBattery(effectiveSlot.batterySavePath);
+        if (!loadedExisting) {
+          final nativeErr = await NativeEmulatorBridge.getLastSaveError();
+          final errMsg = nativeErr.isNotEmpty
+              ? nativeErr
+              : 'Emulator core failed to load battery save "${effectiveSlot.saveFileDisplayName}".';
+          _lastSaveError = errMsg;
+          throw StateError(errMsg);
+        }
+
+        if (!effectiveSlot.isOccupied) {
+          effectiveSlot = effectiveSlot.copyWith(isOccupied: true, updatedAt: DateTime.now());
+          await _db.updateSaveSlot(effectiveSlot);
+        }
+      } else {
+        _hasSessionCheckpoint = false;
+        _sessionStartedAsNew = true;
+        _checkpointFailed = false;
+      }
+
+      debugPrint(
+        '[Oarfish Launch] romDisplayName=${game.effectiveRomFileName} romPath=${game.romPath} '
+        'gameId=${game.id} instance=${effectiveSlot.slotNumber} '
+        'saveFile=${effectiveSlot.saveFileDisplayName} saveDest=${effectiveSlot.batterySavePath} '
+        'saveBytes=${existingSaveBytes?.length ?? 0} core=${adapter.coreIdentifier} '
+        'loadedExisting=$loadedExisting newSave=${!loadedExisting}',
+      );
+
+      // 7. Apply user audio volume and default 1.0x speed
+      await _settingsService.initialize();
+      adapter.setVolume(_settingsService.audioVolume);
+      adapter.setFastForward(_settingsService.defaultFastForwardSpeed);
+
+      // 8. Start emulation
+      await adapter.start();
+    } catch (_) {
+      try {
+        await adapter.release();
+      } catch (_) {}
+      if (identical(_core, adapter)) {
+        _core = null;
+      }
+      await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
+      rethrow;
+    }
     _runningGame = game;
-    _runningSlot = slot;
+    _runningSlot = effectiveSlot;
     _sessionPlaytimeSeconds = 0;
 
-    // 7. Start Playtime tracker and periodic autosave timers
-    _startTimers(game.id, slot.slotNumber);
+    // 9. Start Playtime tracker and periodic backup timers
+    _startTimers(game.id, effectiveSlot.slotNumber);
 
     notifyListeners();
     return true;
@@ -156,26 +301,52 @@ class EmulatorService extends ChangeNotifier {
       }
     });
 
-    // Checkpoint battery save every 60 seconds
+    // Checkpoint battery save & rolling backup every 45 seconds
+    // (Note: Native C++ emulation loop also syncs dirty SRAM to disk every 3s!)
     _periodicAutosaveTimer?.cancel();
-    _periodicAutosaveTimer = Timer.periodic(const Duration(seconds: 60), (timer) async {
-      if (_core != null && _core!.isRunning) {
+    _periodicAutosaveTimer = Timer.periodic(const Duration(seconds: 45), (timer) async {
+      if (_core != null && _core!.isRunning && !_core!.isPaused) {
         await checkpointBatterySave(BackupType.periodic);
       }
     });
   }
 
-  /// Checkpoints the battery save to disk atomically and creates a backup
-  Future<void> checkpointBatterySave(BackupType backupType) async {
-    if (_runningSlot == null || _core == null) return;
-    final slot = _runningSlot!;
-    final saveFile = File(slot.batterySavePath);
+  /// Synchronized, serialized battery save flush & optional backup creation.
+  /// Returns true if flushed cleanly (or no dirty data existed); returns false and sets [lastSaveError] on failure.
+  Future<bool> checkpointBatterySave(BackupType backupType) {
+    return _withSaveLock<bool>(() async {
+      final core = _core;
+      final slot = _runningSlot;
+      final game = _runningGame;
+      if (slot == null || core == null || game == null) return true;
 
-    // Tell core to flush battery memory to disk
-    await _core!.saveBattery(saveFile.path);
+      final saved = await core.saveBattery(slot.batterySavePath);
+      if (!saved) {
+        final nativeErr = await NativeEmulatorBridge.getLastSaveError();
+        _lastSaveError = nativeErr.isNotEmpty
+            ? nativeErr
+            : 'Failed to flush battery save for ${game.title} (Instance ${slot.slotNumber}).';
+        notifyListeners();
+        return false;
+      }
 
-    // Create rolling backup
-    await _backupService.createBackup(slotId: slot.id, backupType: backupType);
+      _lastSaveError = null;
+
+      // Ensure DB reflects occupied status once non-empty save exists at destination (SAF or local)
+      if (await SafBridge.saveExistsAndNonEmpty(slot.batterySavePath)) {
+        if (!slot.isOccupied) {
+          final updated = slot.copyWith(isOccupied: true, updatedAt: DateTime.now());
+          await _db.updateSaveSlot(updated);
+          _runningSlot = updated;
+        }
+        try {
+          await _backupService.createBackup(slotId: slot.id, backupType: backupType);
+        } catch (e) {
+          debugPrint('Non-fatal backup error: $e');
+        }
+      }
+      return true;
+    });
   }
 
   /// Checks whether a specific game and slot are currently running in the emulator
@@ -187,23 +358,29 @@ class EmulatorService extends ChangeNotifier {
   }
 
   /// Synchronizes and flushes pending battery save RAM to disk safely before export
-  Future<bool> flushSaveForExport({required String gameId, required int slotNumber}) async {
-    if (!isSlotRunning(gameId, slotNumber)) return true;
+  Future<bool> flushSaveForExport({required String gameId, required int slotNumber}) {
+    return _withSaveLock<bool>(() async {
+      if (!isSlotRunning(gameId, slotNumber)) return true;
 
-    final wasPaused = _core!.isPaused;
-    if (!wasPaused) {
-      await _core!.pause();
-    }
-    try {
+      final core = _core!;
       final slot = _runningSlot!;
-      final saveFile = File(slot.batterySavePath);
-      final saved = await _core!.saveBattery(saveFile.path);
-      return saved;
-    } finally {
-      if (!wasPaused && _core != null && _core!.isRunning) {
-        await _core!.resume();
+      final wasPaused = core.isPaused;
+      if (!wasPaused) {
+        await core.pause();
       }
-    }
+      try {
+        final saved = await core.saveBattery(slot.batterySavePath);
+        if (!saved) {
+          final nativeErr = await NativeEmulatorBridge.getLastSaveError();
+          _lastSaveError = nativeErr.isNotEmpty ? nativeErr : 'Export flush failed.';
+        }
+        return saved;
+      } finally {
+        if (!wasPaused && _core != null && _core!.isRunning) {
+          await _core!.resume();
+        }
+      }
+    });
   }
 
   /// Sets gamepad / touch key bitmask
@@ -238,10 +415,11 @@ class EmulatorService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Toggles fast forward between 1.0x and 2.0x
-  void toggleFastForward() {
+  /// Toggles fast forward between 1.0x and [targetSpeed] (default 2.0x)
+  void toggleFastForward({double targetSpeed = 2.0}) {
     if (_core == null) return;
-    final newSpeed = _core!.fastForwardSpeed > 1.0 ? 1.0 : 2.0;
+    final resolvedTarget = targetSpeed > 1.0 ? targetSpeed : 2.0;
+    final newSpeed = _core!.fastForwardSpeed > 1.0 ? 1.0 : resolvedTarget;
     setFastForward(newSpeed);
   }
 
@@ -261,13 +439,14 @@ class EmulatorService extends ChangeNotifier {
   }
 
   /// Safely exits the currently running game session with saving
-  Future<void> exitCurrentGame() async {
-    await quitWithSaving();
+  Future<bool> exitCurrentGame() async {
+    return await quitWithSaving();
   }
 
-  /// Pauses, flushes battery save RAM, backs up, and cleanly stops emulation
-  Future<void> quitWithSaving() async {
-    if (_core == null && _runningGame == null) return;
+  /// Pauses, flushes battery save RAM, backs up, and cleanly stops emulation.
+  /// Returns true if battery save persisted cleanly, false if save failed.
+  Future<bool> quitWithSaving() async {
+    if (_core == null && _runningGame == null) return true;
 
     // Stop timers immediately
     _playtimeTimer?.cancel();
@@ -275,27 +454,53 @@ class EmulatorService extends ChangeNotifier {
     _periodicAutosaveTimer?.cancel();
     _periodicAutosaveTimer = null;
 
-    // Checkpoint battery save on exit
-    if (_runningSlot != null) {
-      await checkpointBatterySave(BackupType.manual);
+    // Pause before flushing to synchronize emulation thread
+    if (_core != null && _core!.isRunning && !_core!.isPaused) {
+      await _core!.pause();
     }
 
-    // Clean up session checkpoint file
-    if (_runningGame != null && _runningSlot != null) {
-      try {
-        final cpFile = _storage.getSessionCheckpointFile(_runningGame!.id, _runningSlot!.slotNumber);
-        if (await cpFile.exists()) {
-          await cpFile.delete();
+    // Wait for any in-flight save + execute pre-unload flush
+    bool savedOk = true;
+    final game = _runningGame;
+    final slot = _runningSlot;
+    if (slot != null) {
+      savedOk = await checkpointBatterySave(BackupType.manual);
+    }
+
+    // Stop and release native core (C++ unloadCurrentCore also captures post-unload melonDS flush!)
+    await _withSaveLock<void>(() async {
+      if (_core != null) {
+        await _core!.stop();
+        await _core!.release();
+        _core = null;
+      }
+
+      final errAfterRelease = await NativeEmulatorBridge.getLastSaveError();
+      if (errAfterRelease.isNotEmpty) {
+        _lastSaveError = errAfterRelease;
+        savedOk = false;
+      }
+
+      // Refresh instance backup after core unload if a save file was written during unload
+      if (slot != null && game != null) {
+        if (await SafBridge.saveExistsAndNonEmpty(slot.batterySavePath)) {
+          if (!slot.isOccupied) {
+            await _db.updateSaveSlot(slot.copyWith(isOccupied: true, updatedAt: DateTime.now()));
+          }
+          try {
+            await _backupService.createBackup(slotId: slot.id, backupType: BackupType.manual);
+          } catch (_) {}
         }
-      } catch (_) {}
-    }
 
-    // Release emulator resources
-    if (_core != null) {
-      await _core!.stop();
-      await _core!.release();
-      _core = null;
-    }
+        // Remove session checkpoint only once shutdown finished safely
+        try {
+          final cpFile = _storage.getSessionCheckpointFile(game.id, slot.slotNumber);
+          if (await cpFile.exists()) {
+            await cpFile.delete();
+          }
+        } catch (_) {}
+      }
+    });
 
     _runningGame = null;
     _runningSlot = null;
@@ -304,6 +509,7 @@ class EmulatorService extends ChangeNotifier {
     _sessionStartedAsNew = false;
     _checkpointFailed = false;
     notifyListeners();
+    return savedOk;
   }
 
   /// Stops emulation and reverts battery save to session-start checkpoint (discarding autosaves)
@@ -320,32 +526,44 @@ class EmulatorService extends ChangeNotifier {
     final game = _runningGame;
     final slot = _runningSlot;
 
-    // Stop core immediately without saving memory
-    if (_core != null) {
-      await _core!.stop();
-      await _core!.release();
-      _core = null;
-    }
+    await _withSaveLock<void>(() async {
+      // Stop core immediately without saving memory
+      if (_core != null) {
+        await _core!.stop();
+        await _core!.release();
+        _core = null;
+      }
 
-    if (game != null && slot != null) {
-      final slotFile = File(slot.batterySavePath);
-      final cpFile = _storage.getSessionCheckpointFile(game.id, slot.slotNumber);
+      if (game != null && slot != null) {
+        final cpFile = _storage.getSessionCheckpointFile(game.id, slot.slotNumber);
+        final coreDir = _storage.getIsolatedSaveDir(game.id, slot.slotNumber);
 
-      if (_sessionStartedAsNew) {
-        // Playthrough was started fresh: delete any newly created battery save
-        if (await slotFile.exists()) {
+        if (_sessionStartedAsNew) {
+          // Playthrough was started fresh: delete any newly created battery save
+          await SafBridge.deleteSaveFile(slot.batterySavePath);
+          if (await coreDir.exists()) {
+            try {
+              await coreDir.delete(recursive: true);
+            } catch (_) {}
+          }
+          await _db.updateSaveSlot(slot.copyWith(isOccupied: false, updatedAt: DateTime.now()));
+        } else if (_hasSessionCheckpoint && await cpFile.exists()) {
+          // Revert session: restore initial checkpoint bytes back to instance destination (SAF or local)
           try {
-            await slotFile.delete();
+            final cpBytes = await cpFile.readAsBytes();
+            final restoreRes = await SafBridge.writeSaveBytesAtomic(slot.batterySavePath, cpBytes);
+            if (restoreRes.ok) {
+              await cpFile.delete();
+              if (await coreDir.exists()) {
+                await coreDir.delete(recursive: true);
+              }
+            } else {
+              _lastSaveError = restoreRes.error;
+            }
           } catch (_) {}
         }
-      } else if (_hasSessionCheckpoint && await cpFile.exists()) {
-        // Revert session: restore initial checkpoint over active slot file
-        try {
-          await cpFile.copy(slotFile.path);
-          await cpFile.delete();
-        } catch (_) {}
       }
-    }
+    });
 
     _runningGame = null;
     _runningSlot = null;
@@ -353,6 +571,7 @@ class EmulatorService extends ChangeNotifier {
     _hasSessionCheckpoint = false;
     _sessionStartedAsNew = false;
     _checkpointFailed = false;
+    _lastSaveError = null;
     notifyListeners();
   }
 
@@ -388,5 +607,6 @@ class EmulatorService extends ChangeNotifier {
     _runningSlot = null;
     _core = null;
     _sessionPlaytimeSeconds = 0;
+    _lastSaveError = null;
   }
 }
