@@ -2,8 +2,6 @@
 
 An offline Game Boy Advance and Nintendo DS emulator and game launcher for Android.
 
-**Platform:** Android · **Repository:** https://github.com/Krish-A-G/Oarfish
-
 ---
 
 ## Features

@@ -180,7 +180,7 @@ void main() {
 
       await slotService.addInstance(game);
       final slot1 = await slotService.startNewGame(game: game, slotNumber: 1);
-      expect(slot1.isOccupied, isTrue);
+      expect(slot1.isOccupied, isFalse);
       expect(slot1.playtimeSeconds, equals(0));
 
       final slot2 = await db.getSaveSlot(game.id, 2);

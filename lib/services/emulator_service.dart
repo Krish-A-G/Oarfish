@@ -17,6 +17,34 @@ import 'save_manager_service.dart';
 import 'save_slot_service.dart';
 import 'settings_service.dart';
 
+/// Zone-safe FIFO async mutex for serializing singleton operations without
+/// chaining completed Futures across distinct widget/test Zones.
+class _AsyncMutex {
+  bool _locked = false;
+  final List<Completer<void>> _waiters = <Completer<void>>[];
+
+  Future<T> synchronized<T>(Future<T> Function() action) async {
+    if (_locked) {
+      final waiter = Completer<void>();
+      _waiters.add(waiter);
+      await waiter.future;
+    }
+    _locked = true;
+    try {
+      return await action();
+    } finally {
+      if (_waiters.isNotEmpty) {
+        final next = _waiters.removeAt(0);
+        if (!next.isCompleted) {
+          next.complete();
+        }
+      } else {
+        _locked = false;
+      }
+    }
+  }
+}
+
 class EmulatorService extends ChangeNotifier {
   static final EmulatorService _instance = EmulatorService._internal();
   factory EmulatorService() => _instance;
@@ -43,26 +71,17 @@ class EmulatorService extends ChangeNotifier {
   bool _checkpointFailed = false;
   String? _lastSaveError;
 
-  // Sequential async mutex preventing concurrent battery save / shutdown races
-  Future<void> _saveLockChain = Future<void>.value();
+  // Sequential async mutexes preventing concurrent launch / battery save / shutdown races
+  final _AsyncMutex _saveMutex = _AsyncMutex();
+  final _AsyncMutex _launchMutex = _AsyncMutex();
 
   bool get hasSessionCheckpoint => _hasSessionCheckpoint;
   bool get sessionStartedAsNew => _sessionStartedAsNew;
   bool get checkpointFailed => _checkpointFailed;
   String? get lastSaveError => _lastSaveError;
 
-  Future<T> _withSaveLock<T>(Future<T> Function() action) {
-    final completer = Completer<T>();
-    _saveLockChain = _saveLockChain.then((_) async {
-      try {
-        final result = await action();
-        completer.complete(result);
-      } catch (e, st) {
-        completer.completeError(e, st);
-      }
-    });
-    return completer.future;
-  }
+  Future<T> _withSaveLock<T>(Future<T> Function() action) =>
+      _saveMutex.synchronized(action);
 
   void toggleMute() {
     _isMuted = !_isMuted;
@@ -94,70 +113,89 @@ class EmulatorService extends ChangeNotifier {
   /// 3. Read & validate existing save data BEFORE initializing core (never overwrite corrupted/unreadable saves)
   /// 4. Clean core scratch directory & initialize core + load ROM
   /// 5. Load & verify battery save into core before starting gameplay
-  Future<bool> launchGame(Game game, SaveSlot slot) async {
-    // 1. If a game is already running, exit cleanly first
-    if (_runningGame != null) {
-      await exitCurrentGame();
-    }
+  Future<bool> launchGame(Game game, SaveSlot slot) =>
+      _launchMutex.synchronized(() => _launchGameInternal(game, slot));
 
-    _lastSaveError = null;
-    await NativeEmulatorBridge.setAndroidGameState(isLoading: true, isPlaying: false);
+  Future<bool> _launchGameInternal(Game game, SaveSlot slot) async {
+      // 1. If a game is already running, exit cleanly first
+      if (_runningGame != null) {
+        await exitCurrentGame();
+      }
 
-    // 2. Verify ROM accessibility before touching core or save state
-    if (game.isSafUri) {
-      if (game.folderUri != null && game.folderUri!.isNotEmpty) {
-        final access = await SafBridge.checkFolderAccess(game.folderUri!);
-        if (!access.isAccessible) {
+      _lastSaveError = null;
+      await NativeEmulatorBridge.setAndroidGameState(isLoading: true, isPlaying: false);
+
+      // 2. Verify ROM accessibility before touching core or save state
+      if (game.isSafUri) {
+        if (game.folderUri != null && game.folderUri!.isNotEmpty) {
+          final access = await SafBridge.checkFolderAccess(game.folderUri!);
+          if (!access.isAccessible) {
+            final msg = access.errorMessage ?? 'ROM folder is inaccessible or permission was revoked.';
+            _lastSaveError = msg;
+            await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
+            throw FileSystemException(msg, game.romPath);
+          }
+        }
+      } else if (game.romPath.isNotEmpty) {
+        final romFile = File(game.romPath);
+        if (!await romFile.exists()) {
+          final msg = 'ROM file not found at ${game.romPath}';
+          _lastSaveError = msg;
           await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
-          throw FileSystemException(
-            access.errorMessage ?? 'ROM folder is inaccessible or permission was revoked.',
-            game.romPath,
-          );
+          throw FileSystemException(msg, game.romPath);
         }
       }
-    } else if (game.romPath.isNotEmpty) {
-      final romFile = File(game.romPath);
-      if (!await romFile.exists()) {
-        await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
-        throw FileSystemException('ROM file not found at ${game.romPath}', game.romPath);
+
+      // 3. Resolve authoritative instance save destination (SAF safsave:: or alongside ROM)
+      final currentSlot = (await _db.getSaveSlot(game.id, slot.slotNumber)) ?? slot;
+      String effectiveSavePath = currentSlot.batterySavePath;
+      if (effectiveSavePath.isEmpty) {
+        effectiveSavePath = _storage.resolveInstanceSavePath(game, currentSlot.slotNumber);
       }
-    }
+      var effectiveSlot = currentSlot.batterySavePath == effectiveSavePath
+          ? currentSlot
+          : currentSlot.copyWith(batterySavePath: effectiveSavePath);
 
-    // 3. Resolve authoritative instance save destination (SAF safsave:: or alongside ROM)
-    final currentSlot = (await _db.getSaveSlot(game.id, slot.slotNumber)) ?? slot;
-    String effectiveSavePath = currentSlot.batterySavePath;
-    if (effectiveSavePath.isEmpty) {
-      effectiveSavePath = _storage.resolveInstanceSavePath(game, currentSlot.slotNumber);
-    }
-    var effectiveSlot = currentSlot.batterySavePath == effectiveSavePath
-        ? currentSlot
-        : currentSlot.copyWith(batterySavePath: effectiveSavePath);
+      // Clean up any leftover temp files from interrupted previous sessions
+      final savesDir = _storage.getGameSavesDirectory(game.id);
+      await _storage.recoverInterruptedWrites(savesDir);
+      if (!game.isSafUri && game.romPath.isNotEmpty) {
+        await _storage.recoverInterruptedWrites(Directory(p.dirname(game.romPath)));
+      }
 
-    // Clean up any leftover temp files from interrupted previous sessions
-    final savesDir = _storage.getGameSavesDirectory(game.id);
-    await _storage.recoverInterruptedWrites(savesDir);
-    if (!game.isSafUri && game.romPath.isNotEmpty) {
-      await _storage.recoverInterruptedWrites(Directory(p.dirname(game.romPath)));
-    }
-
-    // Read & validate existing battery save BEFORE initializing emulator core
-    final existingSaveBytes = await SafBridge.readSaveBytes(effectiveSlot.batterySavePath);
-    if (existingSaveBytes != null) {
-      final validation = SaveManagerService().validateSaveBytes(existingSaveBytes, game.platform);
-      if (!validation.isValid) {
-        final msg = 'Existing save file "${effectiveSlot.saveFileDisplayName}" cannot be loaded: '
-            '${validation.errorMessage ?? 'invalid format'}. Original file preserved.';
+      // Read & validate existing battery save BEFORE initializing emulator core.
+      // Missing saves on fresh instances (isOccupied == false) are normal first launches.
+      final saveRead = await SafBridge.readSaveResult(effectiveSlot.batterySavePath);
+      Uint8List? existingSaveBytes;
+      if (saveRead.isPermissionDenied) {
+        final msg = saveRead.error ??
+            'ROM folder read permission was revoked. Please reselect your ROM folder.';
         _lastSaveError = msg;
         await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
-        throw StateError(msg);
+        throw FileSystemException(msg, effectiveSlot.batterySavePath);
+      } else if (saveRead.isError) {
+        final msg = saveRead.error ??
+            'Failed reading save file "${effectiveSlot.saveFileDisplayName}".';
+        _lastSaveError = msg;
+        await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
+        throw FileSystemException(msg, effectiveSlot.batterySavePath);
+      } else if (saveRead.isFound) {
+        existingSaveBytes = saveRead.bytes!;
+        final validation = SaveManagerService().validateSaveBytes(existingSaveBytes, game.platform);
+        if (!validation.isValid) {
+          final msg = 'Existing save file "${effectiveSlot.saveFileDisplayName}" cannot be loaded: '
+              '${validation.errorMessage ?? 'invalid format'}. Original file preserved.';
+          _lastSaveError = msg;
+          await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
+          throw StateError(msg);
+        }
+      } else if (effectiveSlot.isOccupied) {
+        final msg = 'Expected save file "${effectiveSlot.saveFileDisplayName}" was not found. '
+            'If it was removed externally, refresh Game Details before starting a new game.';
+        _lastSaveError = msg;
+        await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
+        throw FileSystemException(msg, effectiveSlot.batterySavePath);
       }
-    } else if (effectiveSlot.isOccupied) {
-      final msg = 'Expected save file "${effectiveSlot.saveFileDisplayName}" was not found or could not be read. '
-          'Refusing to start a new game.';
-      _lastSaveError = msg;
-      await NativeEmulatorBridge.setAndroidGameState(isLoading: false, isPlaying: false);
-      throw FileSystemException(msg, effectiveSlot.batterySavePath);
-    }
 
     // Prepare clean isolated core scratch directory (remove any stale .sav/.srm before core init)
     final isolatedSaveDir = _storage.getIsolatedSaveDir(game.id, effectiveSlot.slotNumber);
@@ -603,6 +641,10 @@ class EmulatorService extends ChangeNotifier {
 
   @visibleForTesting
   void clearRunningForTesting() {
+    _playtimeTimer?.cancel();
+    _playtimeTimer = null;
+    _periodicAutosaveTimer?.cancel();
+    _periodicAutosaveTimer = null;
     _runningGame = null;
     _runningSlot = null;
     _core = null;

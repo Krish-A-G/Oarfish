@@ -268,30 +268,61 @@ object SafStorageHelper {
         }
     }
 
-    fun readSafSaveBytes(context: Context, safRef: String): ByteArray? {
+    fun readSafSaveWithStatus(context: Context, safRef: String): Map<String, Any?> {
         lastError = ""
         val target = parseSafSaveRef(safRef)
         if (target == null) {
             lastError = "Invalid SAF save reference: $safRef"
             Log.e("OarfishSAF", lastError)
-            return null
+            return mapOf("status" to "error", "error" to lastError)
         }
         val treeUri = Uri.parse(target.treeUri)
         val perms = context.contentResolver.persistedUriPermissions
         val hasReadPerm = perms.any { it.uri == treeUri && it.isReadPermission }
         if (!hasReadPerm) {
-            lastError = "ROM folder read permission was revoked."
-            Log.e("OarfishSAF", "readSafSaveBytes denied: $lastError file=${target.fileName}")
-            return null
+            lastError = "ROM folder permission was revoked. Please reselect your ROM folder."
+            Log.e("OarfishSAF", "readSafSaveWithStatus denied: $lastError file=${target.fileName}")
+            return mapOf("status" to "permissionDenied", "error" to lastError)
         }
-        val existingUri = findChildByName(context.contentResolver, treeUri, target.parentDocId, target.fileName)
+
+        val lookup = try {
+            findChildByNameChecked(context.contentResolver, treeUri, target.parentDocId, target.fileName)
+        } catch (sec: SecurityException) {
+            lastError = sec.message ?: "SAF read permission denied for ${target.fileName}."
+            Log.e("OarfishSAF", "readSafSaveWithStatus security error: $lastError")
+            return mapOf("status" to "permissionDenied", "error" to lastError)
+        } catch (t: Throwable) {
+            lastError = t.message ?: "Failed querying ROM folder for ${target.fileName}."
+            Log.e("OarfishSAF", "readSafSaveWithStatus query error: $lastError")
+            return mapOf("status" to "error", "error" to lastError)
+        }
+
+        val existingUri = lookup.uri
         if (existingUri == null) {
-            Log.i("OarfishSAF", "readSafSaveBytes: no save file found for ${target.fileName} (fresh instance)")
-            return null
+            if (!lookup.querySucceeded) {
+                lastError = "ROM folder storage provider did not respond while checking ${target.fileName}."
+                Log.e("OarfishSAF", "readSafSaveWithStatus provider error: $lastError")
+                return mapOf("status" to "error", "error" to lastError)
+            }
+            Log.i("OarfishSAF", "readSafSaveWithStatus: no save file found for ${target.fileName} (fresh instance)")
+            return mapOf("status" to "missing")
         }
+
         val bytes = readBytes(context, existingUri.toString(), 0L, -1)
-        Log.i("OarfishSAF", "readSafSaveBytes: file=${target.fileName} uri=$existingUri bytes=${bytes?.size ?: -1}")
-        return bytes
+        if (bytes == null) {
+            if (lastError.isEmpty()) {
+                lastError = "Failed reading ${target.fileName} from SAF storage."
+            }
+            Log.e("OarfishSAF", "readSafSaveWithStatus read failure: $lastError")
+            return mapOf("status" to "error", "error" to lastError)
+        }
+        Log.i("OarfishSAF", "readSafSaveWithStatus: file=${target.fileName} uri=$existingUri bytes=${bytes.size}")
+        return mapOf("status" to "found", "bytes" to bytes)
+    }
+
+    fun readSafSaveBytes(context: Context, safRef: String): ByteArray? {
+        val result = readSafSaveWithStatus(context, safRef)
+        return if (result["status"] == "found") result["bytes"] as? ByteArray else null
     }
 
     fun writeSafSaveBytes(context: Context, safRef: String, bytes: ByteArray): Boolean {
@@ -510,12 +541,17 @@ object SafStorageHelper {
         }
     }
 
-    private fun findChildByName(
+    private data class ChildLookupResult(
+        val uri: Uri?,
+        val querySucceeded: Boolean,
+    )
+
+    private fun findChildByNameChecked(
         resolver: ContentResolver,
         treeUri: Uri,
         parentDocId: String,
         targetName: String,
-    ): Uri? {
+    ): ChildLookupResult {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -523,21 +559,37 @@ object SafStorageHelper {
         )
         var cursor: Cursor? = null
         try {
-            cursor = resolver.query(childrenUri, projection, null, null, null) ?: return null
+            cursor = resolver.query(childrenUri, projection, null, null, null)
+                ?: return ChildLookupResult(uri = null, querySucceeded = false)
             val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
             while (cursor.moveToNext()) {
                 val docId = if (idIdx >= 0) cursor.getString(idIdx) else null
                 val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
                 if (docId != null && name != null && name.equals(targetName, ignoreCase = true)) {
-                    return DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    return ChildLookupResult(
+                        uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId),
+                        querySucceeded = true,
+                    )
                 }
             }
-        } catch (_: Throwable) {
+            return ChildLookupResult(uri = null, querySucceeded = true)
         } finally {
             try { cursor?.close() } catch (_: Throwable) {}
         }
-        return null
+    }
+
+    private fun findChildByName(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        parentDocId: String,
+        targetName: String,
+    ): Uri? {
+        return try {
+            findChildByNameChecked(resolver, treeUri, parentDocId, targetName).uri
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun querySingleDocument(resolver: ContentResolver, docUri: Uri): Map<String, Any?>? {

@@ -142,7 +142,7 @@ class SaveSlotService extends ChangeNotifier {
     }
 
     final updatedSlot = slot.copyWith(
-      isOccupied: true,
+      isOccupied: false,
       playtimeSeconds: 0,
       updatedAt: DateTime.now(),
     );

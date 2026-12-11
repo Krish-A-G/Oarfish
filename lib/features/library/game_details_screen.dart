@@ -41,9 +41,11 @@ class _GameDetailsScreenState extends State<GameDetailsScreen> {
   final AppStorageManager _storage = AppStorageManager();
 
   List<SaveSlot> _slots = [];
+  List<String> _refreshWarnings = [];
   bool _isLoading = true;
   bool _isRefreshingInstances = false;
   bool _isAddingInstance = false;
+  bool _isLaunching = false;
 
   @override
   void initState() {
@@ -61,16 +63,19 @@ class _GameDetailsScreenState extends State<GameDetailsScreen> {
     final canScanFolder = widget.game.isSafUri ||
         (widget.game.romPath.isNotEmpty &&
             File(widget.game.romPath).existsSync());
+    List<String> warnings = [];
     if (canScanFolder) {
       try {
         final refreshed = await _folderService.refreshInstancesForGame(widget.game);
         slots = refreshed.instances;
+        warnings = refreshed.ambiguousWarnings;
       } catch (_) {}
     }
 
     if (!mounted) return;
     setState(() {
       _slots = slots;
+      _refreshWarnings = warnings;
       _isLoading = false;
     });
   }
@@ -83,16 +88,21 @@ class _GameDetailsScreenState extends State<GameDetailsScreen> {
       if (!mounted) return;
       setState(() {
         _slots = result.instances;
+        _refreshWarnings = result.ambiguousWarnings;
         _isRefreshingInstances = false;
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            result.newlyDiscoveredCount > 0
-                ? 'Discovered ${result.newlyDiscoveredCount} ${result.newlyDiscoveredCount == 1 ? 'save file' : 'save files'}'
-                : 'Instances synced with ROM folder',
+            result.ambiguousWarnings.isNotEmpty
+                ? result.ambiguousWarnings.first
+                : result.newlyDiscoveredCount > 0
+                    ? 'Discovered ${result.newlyDiscoveredCount} ${result.newlyDiscoveredCount == 1 ? 'save file' : 'save files'}'
+                    : 'Instances synced with ROM folder',
           ),
-          backgroundColor: AppTheme.surfaceElevated,
+          backgroundColor: result.ambiguousWarnings.isNotEmpty
+              ? AppTheme.warningAmber
+              : AppTheme.surfaceElevated,
         ),
       );
     } catch (e) {
@@ -149,14 +159,20 @@ class _GameDetailsScreenState extends State<GameDetailsScreen> {
   }
 
   Future<void> _launchSlot(SaveSlot slot) async {
-    await _slotService.setActiveInstance(widget.game.id, slot.slotNumber);
-    if (!mounted) return;
-    await Navigator.of(context).push(
-      AppMotion.createPageRoute(
-        page: EmulatorScreen(game: widget.game, slot: slot),
-      ),
-    );
-    _loadSlots();
+    if (_isLaunching) return;
+    _isLaunching = true;
+    try {
+      await _slotService.setActiveInstance(widget.game.id, slot.slotNumber);
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        AppMotion.createPageRoute(
+          page: EmulatorScreen(game: widget.game, slot: slot),
+        ),
+      );
+      _loadSlots();
+    } finally {
+      _isLaunching = false;
+    }
   }
 
   Future<void> _startNewGameInSlot(int slotNumber) async {
@@ -522,6 +538,27 @@ class _GameDetailsScreenState extends State<GameDetailsScreen> {
                     ),
 
                     const SizedBox(height: AppTheme.space8),
+
+                    if (_refreshWarnings.isNotEmpty)
+                      Container(
+                        width: double.infinity,
+                        margin: const EdgeInsets.only(bottom: AppTheme.space12),
+                        padding: const EdgeInsets.all(AppTheme.space12),
+                        decoration: BoxDecoration(
+                          color: AppTheme.warningAmber.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(AppTheme.radiusMedium),
+                          border: Border.all(
+                            color: AppTheme.warningAmber.withValues(alpha: 0.45),
+                          ),
+                        ),
+                        child: Text(
+                          _refreshWarnings.join('\n'),
+                          style: const TextStyle(
+                            color: AppTheme.warningAmber,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
 
                     // 3. Dynamic Save Instances List
                     if (_slots.isEmpty)

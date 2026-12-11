@@ -311,6 +311,13 @@ class MainActivity : FlutterActivity() {
                             runOnUiThread { result.success(bytes) }
                         }
                     }
+                    "readSafSaveWithStatus" -> {
+                        val safRef = call.argument<String>("safRef") ?: ""
+                        ioExecutor.execute {
+                            val res = SafStorageHelper.readSafSaveWithStatus(applicationContext, safRef)
+                            runOnUiThread { result.success(res) }
+                        }
+                    }
                     "writeSafSave" -> {
                         val safRef = call.argument<String>("safRef") ?: ""
                         val bytes = call.argument<ByteArray>("bytes") ?: ByteArray(0)

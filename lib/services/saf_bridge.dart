@@ -4,6 +4,30 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import '../data/storage/app_storage_manager.dart';
 
+enum SaveReadStatus {
+  found,
+  missing,
+  permissionDenied,
+  error,
+}
+
+class SaveReadResult {
+  final SaveReadStatus status;
+  final Uint8List? bytes;
+  final String? error;
+
+  const SaveReadResult({
+    required this.status,
+    this.bytes,
+    this.error,
+  });
+
+  bool get isFound => status == SaveReadStatus.found && bytes != null;
+  bool get isMissing => status == SaveReadStatus.missing;
+  bool get isPermissionDenied => status == SaveReadStatus.permissionDenied;
+  bool get isError => status == SaveReadStatus.error;
+}
+
 class FolderAccessResult {
   final bool isAccessible;
   final String? displayName;
@@ -75,12 +99,6 @@ class SafBridge {
     }
 
     if (isContentUri(folderUri)) {
-      if (!Platform.isAndroid) {
-        return const FolderAccessResult(
-          isAccessible: false,
-          errorMessage: 'SAF URI is only supported on Android.',
-        );
-      }
       try {
         final res = await _channel.invokeMapMethod<String, dynamic>(
           'checkFolderAccess',
@@ -97,6 +115,13 @@ class SafBridge {
           isAccessible: false,
           errorMessage: (res?['error'] as String?) ??
               'Selected ROM folder is inaccessible or permission was revoked.',
+        );
+      } on MissingPluginException {
+        return FolderAccessResult(
+          isAccessible: false,
+          errorMessage: Platform.isAndroid
+              ? 'Native SAF plugin unavailable.'
+              : 'SAF URI is only supported on Android.',
         );
       } catch (e) {
         return FolderAccessResult(
@@ -318,16 +343,92 @@ class SafBridge {
     }
   }
 
-  static Future<Uint8List?> readSaveBytes(String savePathOrRef) async {
-    if (AppStorageManager.isSafSaveRef(savePathOrRef)) {
-      return await _channel.invokeMethod<Uint8List>(
-        'readSafSave',
-        {'safRef': savePathOrRef},
+  /// Distinguishes cleanly between a valid save (`found`), an absent save on
+  /// accessible storage (`missing` — expected for brand-new games), a revoked
+  /// SAF grant (`permissionDenied`), and storage provider/I/O failures (`error`).
+  static Future<SaveReadResult> readSaveResult(String savePathOrRef) async {
+    if (savePathOrRef.isEmpty) {
+      return const SaveReadResult(
+        status: SaveReadStatus.missing,
       );
     }
-    final file = File(savePathOrRef);
-    if (!await file.exists()) return null;
-    return await file.readAsBytes();
+
+    if (AppStorageManager.isSafSaveRef(savePathOrRef)) {
+      try {
+        final raw = await _channel.invokeMapMethod<String, dynamic>(
+          'readSafSaveWithStatus',
+          {'safRef': savePathOrRef},
+        );
+        if (raw != null) {
+          final statusStr = raw['status'] as String? ?? 'error';
+          final err = raw['error'] as String?;
+          switch (statusStr) {
+            case 'found':
+              final bytes = raw['bytes'] as Uint8List?;
+              if (bytes != null) {
+                return SaveReadResult(status: SaveReadStatus.found, bytes: bytes);
+              }
+              return const SaveReadResult(
+                status: SaveReadStatus.error,
+                error: 'SAF save payload missing from provider response.',
+              );
+            case 'missing':
+              return const SaveReadResult(status: SaveReadStatus.missing);
+            case 'permissionDenied':
+              return SaveReadResult(
+                status: SaveReadStatus.permissionDenied,
+                error: err ?? 'ROM folder permission was revoked. Please reselect your ROM folder.',
+              );
+            case 'error':
+            default:
+              return SaveReadResult(
+                status: SaveReadStatus.error,
+                error: err ?? 'Failed reading SAF save file.',
+              );
+          }
+        }
+      } on MissingPluginException {
+        // Fallback when running under unit test mocks that only stub readSafSave
+      } on PlatformException catch (e) {
+        final msg = e.message ?? 'SAF read error';
+        if (msg.toLowerCase().contains('permission') || msg.toLowerCase().contains('revoked')) {
+          return SaveReadResult(status: SaveReadStatus.permissionDenied, error: msg);
+        }
+        return SaveReadResult(status: SaveReadStatus.error, error: msg);
+      }
+
+      // Legacy MethodChannel fallback
+      try {
+        final bytes = await _channel.invokeMethod<Uint8List>(
+          'readSafSave',
+          {'safRef': savePathOrRef},
+        );
+        if (bytes == null) {
+          return const SaveReadResult(status: SaveReadStatus.missing);
+        }
+        return SaveReadResult(status: SaveReadStatus.found, bytes: bytes);
+      } catch (e) {
+        return SaveReadResult(status: SaveReadStatus.error, error: '$e');
+      }
+    }
+
+    try {
+      final file = File(savePathOrRef);
+      if (!await file.exists()) {
+        return const SaveReadResult(status: SaveReadStatus.missing);
+      }
+      final bytes = await file.readAsBytes();
+      return SaveReadResult(status: SaveReadStatus.found, bytes: bytes);
+    } on FileSystemException catch (e) {
+      return SaveReadResult(status: SaveReadStatus.error, error: e.message);
+    } catch (e) {
+      return SaveReadResult(status: SaveReadStatus.error, error: '$e');
+    }
+  }
+
+  static Future<Uint8List?> readSaveBytes(String savePathOrRef) async {
+    final res = await readSaveResult(savePathOrRef);
+    return res.isFound ? res.bytes : null;
   }
 
   static Future<bool> saveExistsAndNonEmpty(String savePathOrRef) async {

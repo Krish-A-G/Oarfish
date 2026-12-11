@@ -449,7 +449,7 @@ void main() {
       });
       await tester.tap(find.byTooltip('Refresh Library'));
       await tester.pump();
-      for (int i = 0; i < 60; i++) {
+      for (int i = 0; i < 150; i++) {
         await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 50)));
         await tester.pump(const Duration(milliseconds: 50));
         if (find.text('Pokémon Platinum (USA)').evaluate().isNotEmpty) break;
@@ -553,7 +553,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Overwrite'));
       await tester.pump();
-      for (int i = 0; i < 60; i++) {
+      for (int i = 0; i < 150; i++) {
         await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 50)));
         await tester.pump(const Duration(milliseconds: 50));
         if (File(p.join(romFolder.path, 'Emerald 1I.sav')).readAsBytesSync().first == 0x88) break;

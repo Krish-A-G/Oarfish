@@ -49,11 +49,13 @@ class InstanceRefreshResult {
   final List<SaveSlot> instances;
   final int newlyDiscoveredCount;
   final int updatedCount;
+  final List<String> ambiguousWarnings;
 
   const InstanceRefreshResult({
     required this.instances,
     required this.newlyDiscoveredCount,
     required this.updatedCount,
+    this.ambiguousWarnings = const [],
   });
 }
 
@@ -291,6 +293,7 @@ class RomFolderService {
   }) async {
     final preferredExt = RomSaveNaming.preferredSaveExtension(game.platform);
     final matchedByNumber = <int, ({FolderFileEntry entry, String ext})>{};
+    final candidatesByNumber = <int, List<FolderFileEntry>>{};
 
     for (final file in siblingFiles) {
       final parsed = RomSaveNaming.parseInstanceSaveFileName(
@@ -300,11 +303,24 @@ class RomFolderService {
       );
       if (parsed == null) continue;
 
+      candidatesByNumber.putIfAbsent(parsed.instanceNumber, () => []).add(file);
+
       final existingMatch = matchedByNumber[parsed.instanceNumber];
       if (existingMatch == null ||
           (existingMatch.ext != preferredExt && parsed.extension == preferredExt)) {
         matchedByNumber[parsed.instanceNumber] =
             (entry: file, ext: parsed.extension);
+      }
+    }
+
+    final ambiguousWarnings = <String>[];
+    for (final entry in candidatesByNumber.entries) {
+      if (entry.value.length > 1) {
+        final chosen = matchedByNumber[entry.key]?.entry.displayName ?? '';
+        final names = entry.value.map((e) => e.displayName).join(', ');
+        ambiguousWarnings.add(
+          'Instance ${entry.key} has multiple save files ($names). Selected "$chosen".',
+        );
       }
     }
 
@@ -415,6 +431,7 @@ class RomFolderService {
       instances: finalSlots,
       newlyDiscoveredCount: max(0, newlyDiscovered),
       updatedCount: updated,
+      ambiguousWarnings: ambiguousWarnings,
     );
   }
 }

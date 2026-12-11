@@ -773,6 +773,11 @@ static bool flushActiveBatterySaveLocked(const std::string& targetPath, bool onl
         }
         in.close();
 
+        if (isBufferUniform(buf.data(), buf.size())) {
+            // Preserve valid existing save or fresh empty state; do not write uninitialized uniform 0x00/0xFF SRAM
+            return true;
+        }
+
         if (writeSaveDestination(targetPath, buf.data(), buf.size())) {
             sLastMelonSavMtimeNs = mtimeNs;
             sLastMelonSavSize = st.st_size;

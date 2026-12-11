@@ -280,7 +280,10 @@ class PokeVaultCoreAdapter implements EmulatorCoreAdapter {
     if (NativeEmulatorBridge.isNativeSupported) {
       return await NativeEmulatorBridge.saveBattery(destinationPath);
     } else {
-      // Headless / test environment: create placeholder only if no save file exists
+      // Headless / test environment: SAF URIs are virtual handles; local tests keep non-fabricating behavior
+      if (AppStorageManager.isSafSaveRef(destinationPath)) {
+        return true;
+      }
       final target = File(destinationPath);
       if (!await target.exists()) {
         final size = platform == PlatformType.gba ? 131072 : 524288;
